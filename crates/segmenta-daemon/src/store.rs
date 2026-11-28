@@ -533,6 +533,10 @@ pub struct Settings {
     pub extract_archives: bool,
     /// Remove the archive after a successful extraction.
     pub extract_remove_source: bool,
+    /// Verify archive integrity on download completion.
+    pub archive_verify_on_finish: bool,
+    /// Maximum archive size to verify automatically on completion.
+    pub archive_verify_threshold_bytes: u64,
     /// Block system sleep while a transfer is running.
     pub inhibit_sleep: bool,
     /// Ask librqbit for the first pieces of a torrent, so playback can start early.
@@ -604,6 +608,8 @@ impl Default for Settings {
             postprocess_command: Vec::new(),
             extract_archives: false,
             extract_remove_source: false,
+            archive_verify_on_finish: true,
+            archive_verify_threshold_bytes: 4 * 1024 * 1024 * 1024,
             inhibit_sleep: true,
             torrent_sequential: false,
             torrent_via_debrid: false,
@@ -731,6 +737,8 @@ pub const SETTING_KEYS: &[&str] = &[
     "postprocess_command",
     "extract_archives",
     "extract_remove_source",
+    "archive_verify_on_finish",
+    "archive_verify_threshold_bytes",
     "inhibit_sleep",
     "torrent_sequential",
     "torrent_via_debrid",

@@ -25,12 +25,13 @@ use crate::events::EventBus;
 use crate::ipc::{hello_result, RpcHandler};
 use crate::postprocess::{HookOptions, HookRun, HookTarget};
 use crate::rpc::{
-    AddDownloadParams, CancelParams, ChecksumParam, DebridResolveParams, DebridTokenParams,
-    DeleteManyParams, DeleteParams, DownloadView, GalleryAddParams, ListParams, MediaAddParams,
-    MediaProbeParams, MediaStatusParams, PackageAssignParams, PackageCreateParams, PackageIdParams,
-    PackageRenameParams, QueueCreateParams, QueueRemoveParams, QueueScheduleParams,
-    RemoteEnableParams, RpcError, RssCheckParams, RssFeedAddParams, RssFeedIdParams, SegmentView,
-    SiteLoginOriginParams, SiteLoginSetParams, SiteRuleIdParams, SiteRuleParams, TaskIdParams,
+    AddDownloadParams, ArchiveCheckParams, CancelParams, ChecksumParam, DebridResolveParams,
+    DebridTokenParams, DeleteManyParams, DeleteParams, DownloadView, GalleryAddParams, ListParams,
+    MediaAddParams, MediaProbeParams, MediaStatusParams, PackageAssignParams, PackageCreateParams,
+    PackageIdParams, PackageRenameParams, QueueCreateParams, QueueRemoveParams,
+    QueueScheduleParams, RemoteEnableParams, RpcError, RssCheckParams, RssFeedAddParams,
+    RssFeedIdParams, SegmentView, SiteLoginOriginParams, SiteLoginSetParams, SiteRuleIdParams,
+    SiteRuleParams, TaskIdParams,
 };
 use crate::scheduler::{resolve_schedule, Clock, LocalClock, QueueSchedule};
 use crate::secrets::SecretStore;
@@ -2572,6 +2573,44 @@ impl Manager {
         serde_json::to_value(settings).map_err(|err| RpcError::internal(err.to_string()))
     }
 
+    async fn archive_check(&self, params: ArchiveCheckParams) -> Result<Value, RpcError> {
+        let path = PathBuf::from(&params.path);
+        if !path.is_absolute() {
+            return Err(RpcError::invalid_params("path must be absolute"));
+        }
+        if !path.exists() {
+            return Err(RpcError::invalid_params(format!(
+                "path `{}` does not exist",
+                path.display()
+            )));
+        }
+
+        let search = crate::postprocess::engine_search_path();
+        let password = params.password;
+        let integrity = tokio::task::spawn_blocking(move || {
+            crate::extract::check_archive(&path, password.as_deref(), &search)
+        })
+        .await
+        .unwrap_or_else(|err| crate::extract::Integrity::Corrupted {
+            message: format!("the archive check thread failed: {err}"),
+        });
+
+        let (status, message) = match integrity {
+            crate::extract::Integrity::Ok => ("ok", String::new()),
+            crate::extract::Integrity::Corrupted { message } => ("corrupted", message),
+            crate::extract::Integrity::Unsupported => (
+                "unsupported",
+                "unsupported archive format or missing tool".to_string(),
+            ),
+            crate::extract::Integrity::Skipped { reason } => ("skipped", reason),
+        };
+
+        Ok(json!({
+            "status": status,
+            "message": message,
+        }))
+    }
+
     fn settings_update(&self, params: Option<Value>) -> Result<Value, RpcError> {
         let Some(Value::Object(patch)) = params else {
             return Err(RpcError::invalid_params("params must be an object"));
@@ -3599,12 +3638,6 @@ async fn run_postprocess(
             return FinalizeOutcome::Clean;
         }
     };
-    // The hook and the scan are independent: with no hook configured the scan still has to
-    // run, which is exactly what the Ubuntu QA caught when an infected file completed.
-    let run_hook = !settings.postprocess_command.is_empty();
-    if !run_hook && !settings.antivirus_enabled {
-        return FinalizeOutcome::Clean;
-    }
     let record = match store.get(task_id) {
         Ok(Some(record)) => record,
         Ok(None) => return FinalizeOutcome::Clean,
@@ -3613,25 +3646,40 @@ async fn run_postprocess(
             return FinalizeOutcome::Clean;
         }
     };
+
+    let run_hook = !settings.postprocess_command.is_empty();
+    let is_archive = crate::extract::is_archive(Path::new(&record.final_path));
+    let file_size = std::fs::metadata(&record.final_path)
+        .map(|m| m.len())
+        .unwrap_or_else(|_| record.total_bytes.unwrap_or(0));
+    let verify_archive = is_archive
+        && settings.archive_verify_on_finish
+        && file_size <= settings.archive_verify_threshold_bytes;
+    let extract_archive = is_archive && settings.extract_archives;
+
+    if !run_hook && !settings.antivirus_enabled && !verify_archive && !extract_archive {
+        return FinalizeOutcome::Clean;
+    }
+
     let _ = store.set_status(task_id, DownloadStatus::Finalizing, None);
     bus.publish(
         "state_changed",
         Some(task_id),
         json!({ "old_state": "downloading", "new_state": "finalizing" }),
     );
-    if !run_hook {
-        return scan_final_file(store, &settings, &record, None).await;
-    }
 
-    let command = settings.postprocess_command.clone();
-    let binary = command.first().cloned().unwrap_or_default();
-    let target = HookTarget::from_file(Path::new(&record.final_path));
-    let options = HookOptions::default();
-    let run = {
-        let command = command.clone();
-        let target = target.clone();
-        let options = options.clone();
-        tokio::task::spawn_blocking(move || crate::postprocess::run(&command, &target, &options))
+    let run = if run_hook {
+        let command = settings.postprocess_command.clone();
+        let binary = command.first().cloned().unwrap_or_default();
+        let target = HookTarget::from_file(Path::new(&record.final_path));
+        let options = HookOptions::default();
+        let run = {
+            let command = command.clone();
+            let target = target.clone();
+            let options = options.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::postprocess::run(&command, &target, &options)
+            })
             .await
             .unwrap_or_else(|err| {
                 HookRun::Ran(crate::postprocess::HookOutcome::not_run(
@@ -3639,36 +3687,84 @@ async fn run_postprocess(
                     &format!("the post-processing thread failed: {err}"),
                 ))
             })
+        };
+
+        if let HookRun::Ran(outcome) = &run {
+            store.record_postprocess(
+                task_id,
+                PostprocessRecord {
+                    exit_code: outcome.exit.code(),
+                    message: outcome.message.clone(),
+                },
+            );
+            tracing::info!(
+                task_id = %task_id,
+                exit_code = ?outcome.exit.code(),
+                succeeded = outcome.exit.succeeded(),
+                message = %outcome.message,
+                "post-processing finished"
+            );
+        }
+        if run.fails_task(options.fail_on_error) {
+            // Unreachable in 0.2 (no setting enables it), kept so the decision of OpenSpec 12
+            // §4 cannot be lost when the setting and an `ERR_POSTPROCESS_*` code land.
+            tracing::warn!(
+                task_id = %task_id,
+                "post-processing is configured to fail the task, but no error code is assigned yet"
+            );
+        }
+        run
+    } else {
+        HookRun::Skipped
     };
 
-    if let HookRun::Ran(outcome) = &run {
-        store.record_postprocess(
-            task_id,
-            PostprocessRecord {
-                exit_code: outcome.exit.code(),
-                message: outcome.message.clone(),
-            },
-        );
-        tracing::info!(
-            task_id = %task_id,
-            exit_code = ?outcome.exit.code(),
-            succeeded = outcome.exit.succeeded(),
-            message = %outcome.message,
-            "post-processing finished"
-        );
+    let mut is_corrupted = false;
+    if verify_archive {
+        let path = std::path::PathBuf::from(&record.final_path);
+        let password = std::env::var("SEGMENTA_EXTRACT_PASSWORD")
+            .ok()
+            .filter(|value| !value.is_empty());
+        let search = crate::postprocess::engine_search_path();
+        let integrity = tokio::task::spawn_blocking(move || {
+            crate::extract::check_archive(&path, password.as_deref(), &search)
+        })
+        .await
+        .unwrap_or_else(|err| crate::extract::Integrity::Corrupted {
+            message: format!("the archive check thread failed: {err}"),
+        });
+
+        match integrity {
+            crate::extract::Integrity::Corrupted { message } => {
+                is_corrupted = true;
+                tracing::warn!(
+                    task_id = %task_id,
+                    message = %message,
+                    "archive verification failed: archive is corrupted"
+                );
+                bus.publish(
+                    "archive_corrupted",
+                    Some(task_id),
+                    json!({
+                        "task_id": task_id,
+                        "path": record.final_path,
+                        "message": message,
+                    }),
+                );
+            }
+            crate::extract::Integrity::Ok => {
+                tracing::info!(task_id = %task_id, "archive verification passed");
+            }
+            crate::extract::Integrity::Unsupported => {
+                tracing::info!(task_id = %task_id, "archive verification unsupported");
+            }
+            crate::extract::Integrity::Skipped { reason } => {
+                tracing::info!(task_id = %task_id, reason = %reason, "archive verification skipped");
+            }
+        }
     }
-    if run.fails_task(options.fail_on_error) {
-        // Unreachable in 0.2 (no setting enables it), kept so the decision of OpenSpec 12
-        // §4 cannot be lost when the setting and an `ERR_POSTPROCESS_*` code land.
-        tracing::warn!(
-            task_id = %task_id,
-            "post-processing is configured to fail the task, but no error code is assigned yet"
-        );
-    }
-    // The scan runs on the file the hook left behind, which may have been rewritten.
-    if settings.extract_archives
-        && crate::extract::is_archive(std::path::Path::new(&record.final_path))
-    {
+
+    // A corrupted archive must not be extracted, moved or deleted.
+    if !is_corrupted && extract_archive {
         let path = std::path::PathBuf::from(&record.final_path);
         let keep_source = !settings.extract_remove_source;
         let password = std::env::var("SEGMENTA_EXTRACT_PASSWORD")
@@ -5317,6 +5413,11 @@ impl RpcHandler for Manager {
                     let parsed: QueueScheduleParams = serde_json::from_value(parse(params)?)
                         .map_err(|err| RpcError::invalid_params(err.to_string()))?;
                     self.schedule_queue(parsed)
+                }
+                "archive.check" => {
+                    let parsed: ArchiveCheckParams = serde_json::from_value(parse(params)?)
+                        .map_err(|err| RpcError::invalid_params(err.to_string()))?;
+                    self.archive_check(parsed).await
                 }
                 other => Err(RpcError::method_not_found(other)),
             }

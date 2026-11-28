@@ -38,6 +38,25 @@ const ARCHIVE_EXTENSIONS: &[&str] = &["zip", "7z", "rar", "001"];
 /// Counter that keeps two concurrent extractions from sharing a staging directory.
 static STAGING: AtomicU64 = AtomicU64::new(0);
 
+/// What happened during archive integrity verification.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Integrity {
+    /// The archive is structurally valid and checksums passed.
+    Ok,
+    /// The archive is damaged, truncated or CRC mismatch occurred.
+    Corrupted {
+        /// Short description of the failure.
+        message: String,
+    },
+    /// The archive format is unsupported or the required tool is missing.
+    Unsupported,
+    /// The file was skipped (not an archive).
+    Skipped {
+        /// Reason for skipping.
+        reason: String,
+    },
+}
+
 /// What happened to one archive.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Extraction {
@@ -269,13 +288,125 @@ pub fn extract(
 
 /// First tool found in `search`, in the documented preference order, with its binary.
 fn detect(search: &[PathBuf]) -> Option<(Tool, PathBuf)> {
-    [Tool::SevenZip, Tool::Unzip].into_iter().find_map(|tool| {
-        search
-            .iter()
-            .map(|dir| dir.join(tool.name()))
-            .find(|binary| binary.is_file())
-            .map(|binary| (tool, binary))
-    })
+    [Tool::SevenZip, Tool::Unzip]
+        .into_iter()
+        .find_map(|tool| find_binary(tool, search).map(|binary| (tool, binary)))
+}
+
+fn find_binary(tool: Tool, search: &[PathBuf]) -> Option<PathBuf> {
+    search
+        .iter()
+        .map(|dir| dir.join(tool.name()))
+        .find(|binary| binary.is_file())
+}
+
+/// Verify archive integrity without extracting files to disk.
+pub fn check_archive(archive: &Path, password: Option<&str>, search: &[PathBuf]) -> Integrity {
+    if !is_archive(archive) {
+        return Integrity::Skipped {
+            reason: "not an archive".to_string(),
+        };
+    }
+
+    let extension = archive
+        .extension()
+        .and_then(OsStr::to_str)
+        .map(|ext| ext.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    if extension == "zip" {
+        check_zip(archive, password)
+    } else {
+        check_seven_zip(archive, password, search)
+    }
+}
+
+fn check_zip(archive: &Path, password: Option<&str>) -> Integrity {
+    let file = match std::fs::File::open(archive) {
+        Ok(file) => file,
+        Err(err) => {
+            return Integrity::Corrupted {
+                message: format!("cannot open archive `{}`: {err}", name_of(archive)),
+            };
+        }
+    };
+
+    let mut zip = match zip::ZipArchive::new(file) {
+        Ok(zip) => zip,
+        Err(zip::result::ZipError::UnsupportedArchive(_)) => return Integrity::Unsupported,
+        Err(err) => {
+            return Integrity::Corrupted {
+                message: format!("invalid zip archive `{}`: {err}", name_of(archive)),
+            };
+        }
+    };
+
+    for i in 0..zip.len() {
+        let mut entry = match password {
+            Some(pass) => match zip.by_index_decrypt(i, pass.as_bytes()) {
+                Ok(Ok(file)) => file,
+                Ok(Err(_invalid_password)) => return Integrity::Unsupported,
+                Err(zip::result::ZipError::UnsupportedArchive(_)) => return Integrity::Unsupported,
+                Err(err) => {
+                    return Integrity::Corrupted {
+                        message: format!("cannot read zip entry {i}: {err}"),
+                    };
+                }
+            },
+            None => match zip.by_index(i) {
+                Ok(file) => file,
+                Err(zip::result::ZipError::UnsupportedArchive(_)) => return Integrity::Unsupported,
+                Err(err) => {
+                    return Integrity::Corrupted {
+                        message: format!("cannot read zip entry {i}: {err}"),
+                    };
+                }
+            },
+        };
+
+        let mut sink = std::io::sink();
+        if let Err(err) = std::io::copy(&mut entry, &mut sink) {
+            return Integrity::Corrupted {
+                message: format!("entry `{}` corrupted: {err}", entry.name()),
+            };
+        }
+    }
+
+    Integrity::Ok
+}
+
+fn check_seven_zip(archive: &Path, password: Option<&str>, search: &[PathBuf]) -> Integrity {
+    let Some(binary) = find_binary(Tool::SevenZip, search) else {
+        return Integrity::Unsupported;
+    };
+
+    let mut args = vec![
+        binary.to_string_lossy().into_owned(),
+        "t".to_string(),
+        "-y".to_string(),
+        archive.to_string_lossy().into_owned(),
+    ];
+    if let Some(password) = password {
+        args.push(format!("-p{password}"));
+    }
+
+    let outcome = run_process(
+        &args,
+        Duration::from_secs(DEFAULT_TIMEOUT_SECS),
+        DEFAULT_CAPTURE_LIMIT,
+        "verify",
+    );
+
+    if outcome.exit.succeeded() {
+        Integrity::Ok
+    } else {
+        let message = if outcome.message.trim().is_empty() {
+            format!("7z integrity check failed for `{}`", name_of(archive))
+        } else {
+            outcome.message
+        };
+        Integrity::Corrupted { message }
+    }
 }
 
 /// Entry names that would escape the destination, if any.

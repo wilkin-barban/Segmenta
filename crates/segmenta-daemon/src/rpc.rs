@@ -720,3 +720,13 @@ pub struct MediaStatusParams {
     #[serde(default)]
     pub batch_id: Option<String>,
 }
+
+/// Parameters of `archive.check`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ArchiveCheckParams {
+    /// Absolute path to the archive file on disk.
+    pub path: String,
+    /// Optional password to open an encrypted archive.
+    #[serde(default)]
+    pub password: Option<String>,
+}
