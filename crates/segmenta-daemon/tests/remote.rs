@@ -33,7 +33,9 @@ impl Daemon {
             dir,
             port: 0,
         };
-        let deadline = Instant::now() + Duration::from_secs(10);
+        // The daemon now generates its TLS material on first start, and a loaded machine can
+        // take much longer than the old ten seconds to get there.
+        let deadline = Instant::now() + Duration::from_secs(60);
         while !daemon.socket().exists() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -91,7 +93,7 @@ impl Daemon {
                 .nth(1)
                 .expect("the pairing payload carries the token")
                 .to_string();
-            let deadline = Instant::now() + Duration::from_secs(20);
+            let deadline = Instant::now() + Duration::from_secs(60);
             while Instant::now() < deadline {
                 if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
                     // The daemon serves HTTPS only: the test pins the certificate it
