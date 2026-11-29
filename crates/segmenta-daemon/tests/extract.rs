@@ -597,6 +597,9 @@ async fn threshold_controls_archive_verification_on_finish() {
 
 #[tokio::test]
 async fn corrupted_archive_on_finish_is_not_extracted_moved_or_deleted() {
+    // This test reads what the *other* verification tests put on PATH: without the shared
+    // guard it can pick up a stub that answers "valid" and then delete the archive.
+    let _guard = serial();
     let dir = tempfile::tempdir().unwrap();
     let h = harness(dir.path());
 
