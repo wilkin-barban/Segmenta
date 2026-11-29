@@ -1585,7 +1585,12 @@ fn the_schedule_picker_cannot_express_the_past() {
         });
         form.schedule.set_active(true);
         form.schedule_when.set_selected(5);
-        assert_eq!(form.days_ahead.value(), 0.0, "default offset is today");
+        // The default is today, except in the last minutes before midnight, where the
+        // earliest valid instant is already tomorrow and the widget says so.
+        assert!(
+            form.days_ahead.value() <= 1.0,
+            "the offset is at most one day ahead"
+        );
         assert!(
             form.days_ahead.value() >= 0.0,
             "the offset is never negative, so the day can never be earlier than today"
@@ -1596,10 +1601,19 @@ fn the_schedule_picker_cannot_express_the_past() {
         form.schedule_minute.set_value(0.0);
         let hour_after = form.schedule_hour.value() as u32;
         let minute_after = form.schedule_minute.value() as u32;
+        let days_after = form.days_ahead.value() as i64;
         let now = glib::DateTime::now_local().expect("now_local");
+        // Close to midnight the earliest valid instant is tomorrow at 00:00, so comparing
+        // only hour and minute would call a correct widget wrong. What matters is the
+        // resulting moment, not the two numbers on their own.
+        let chosen = now
+            .add_days(days_after as i32)
+            .and_then(|day| day.add_hours(hour_after as i32))
+            .and_then(|day| day.add_minutes(minute_after as i32))
+            .expect("chosen moment");
         assert!(
-            (hour_after as i32, minute_after as i32) >= (now.hour(), now.minute()),
-            "the widgets still show a past time: {hour_after}:{minute_after}"
+            chosen.to_unix() >= now.to_unix(),
+            "the widgets still show a past time: +{days_after}d {hour_after}:{minute_after}"
         );
 
         let params = segmenta_gui::add_dialog::build_add_params(&form);

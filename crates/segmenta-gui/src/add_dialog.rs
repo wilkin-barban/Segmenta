@@ -193,6 +193,11 @@ pub fn build_form(defaults: &AddDefaults) -> Form {
         // earliest valid instant so the summary never lies about what will be sent.
         if is_exact && (f_cal.value() as i32) == 0 {
             let earliest = round_up_5_minutes(&now.add_minutes(5).unwrap_or_else(|_| now.clone()));
+            // Close to midnight the earliest valid instant is tomorrow: rounding up wraps to
+            // 00:00, and keeping the day offset at zero would leave a time in the past.
+            if earliest.hour() < now.hour() {
+                f_cal.set_value(1.0);
+            }
             let (want_h, want_m) = (f_hour.value() as i32, f_min.value() as i32);
             if (want_h, want_m) < (earliest.hour(), earliest.minute()) {
                 f_hour.set_value(f64::from(earliest.hour()));
