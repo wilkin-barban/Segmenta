@@ -10,7 +10,8 @@ use segmenta_daemon::manager::Manager;
 use segmenta_daemon::secrets::{open_with, SecretStore};
 use segmenta_daemon::store::{DownloadRecord, DownloadStatus, Store};
 use segmenta_daemon::ziprepair::{
-    repair_archive, RepairError, INJECT_ROLLBACK_FAILURE, INJECT_WRITE_FAILURE,
+    repair_archive, RepairError, INJECT_PANIC_AFTER_WRITE, INJECT_ROLLBACK_FAILURE,
+    INJECT_WRITE_FAILURE, MAX_REPAIR_TOTAL_BYTES,
 };
 use sha2::{Digest, Sha256};
 use std::io::{Cursor, Write};
@@ -708,4 +709,109 @@ async fn test_rpc_archive_repair_error_validation() {
         .await
         .unwrap_err();
     assert_eq!(err4.code, -32602);
+}
+
+#[tokio::test]
+async fn test_injected_panic_after_write_leaves_file_byte_identical_and_reports_restored() {
+    let _guard = SERIAL.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (valid_bytes, _span1, span2) = build_two_entry_zip(b"Good entry 1", b"Corrupted entry 2");
+    let (start2, _size2) = span2;
+
+    let mut corrupted_bytes = valid_bytes.clone();
+    corrupted_bytes[(start2 + 3) as usize] ^= 0xff;
+
+    let archive_path = dir.path().join("injected_panic.zip");
+    std::fs::write(&archive_path, &corrupted_bytes).unwrap();
+
+    let hash_before = sha256_of_file(&archive_path);
+
+    let server = RangeServer::start(ServerConfig {
+        body: valid_bytes,
+        ..ServerConfig::default()
+    })
+    .await;
+
+    INJECT_PANIC_AFTER_WRITE.store(true, Ordering::SeqCst);
+    let result = repair_archive(&archive_path, server.url().as_str(), None, None, None).await;
+    INJECT_PANIC_AFTER_WRITE.store(false, Ordering::SeqCst);
+
+    let err = result.expect_err("repair must fail due to panic inside blocking body");
+    match err {
+        RepairError::WriteFailed { message } => {
+            assert!(
+                message.contains("the original bytes were restored"),
+                "error message must state the original bytes were restored, got: {message}"
+            );
+        }
+        other => panic!("expected WriteFailed, got {other:?}"),
+    }
+
+    let hash_after = sha256_of_file(&archive_path);
+    assert_eq!(
+        hash_before, hash_after,
+        "archive bytes must remain byte-identical after panic rollback"
+    );
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_damaged_span_above_cap_refused_and_leaves_file_byte_identical() {
+    let _guard = SERIAL.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (mut zip_bytes, span1, _span2) = build_two_entry_zip(
+        b"Entry 1 payload",
+        b"Entry 2 to corrupt with oversized span",
+    );
+
+    // Corrupt entry 1's payload byte so that CRC fails
+    let (start1, _size1) = span1;
+    zip_bytes[(start1 + 2) as usize] ^= 0xff;
+
+    // Locate central directory header signature: 0x50, 0x4b, 0x01, 0x02
+    let cd_sig = [0x50, 0x4b, 0x01, 0x02];
+    let cd_pos = zip_bytes
+        .windows(4)
+        .position(|window| window == cd_sig)
+        .expect("central directory header found");
+
+    // Offset 20 in central directory header is compressed_size (u32 LE)
+    // Set it to MAX_REPAIR_TOTAL_BYTES + 1024 = 268436480
+    let oversized: u32 = (MAX_REPAIR_TOTAL_BYTES + 1024) as u32;
+    zip_bytes[cd_pos + 20..cd_pos + 24].copy_from_slice(&oversized.to_le_bytes());
+
+    let archive_path = dir.path().join("oversized_span.zip");
+    std::fs::write(&archive_path, &zip_bytes).unwrap();
+
+    let hash_before = sha256_of_file(&archive_path);
+
+    let err = repair_archive(
+        &archive_path,
+        "http://127.0.0.1:9999/dummy.zip",
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect_err("repair must be refused for oversized span");
+
+    match err {
+        RepairError::SpanTooLarge { requested, limit } => {
+            assert!(requested > limit);
+            assert_eq!(limit, MAX_REPAIR_TOTAL_BYTES);
+            let msg = err.to_string();
+            assert!(
+                msg.contains("download the file again"),
+                "error message must tell user to download the file again, got: {msg}"
+            );
+        }
+        other => panic!("expected SpanTooLarge, got {other:?}"),
+    }
+
+    let hash_after = sha256_of_file(&archive_path);
+    assert_eq!(
+        hash_before, hash_after,
+        "archive bytes must remain byte-identical when oversized span is refused"
+    );
 }

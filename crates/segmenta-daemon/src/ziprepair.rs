@@ -15,26 +15,34 @@
 //! (such as `200 OK`), the operation aborts immediately leaving the file byte-identical.
 //!
 //! Before applying any changes, the original bytes of every affected range are captured.
-//! If any positioned write fails mid-loop or if `check_archive` after writing does not report
-//! `Integrity::Ok`, all original bytes are restored to their exact offsets via positioned writes
-//! and `sync_all()`.
+//! If any positioned write fails mid-loop, or if a panic occurs during write/verify, or if
+//! `check_archive` after writing does not report `Integrity::Ok`, all original bytes are
+//! restored to their exact offsets via positioned writes and `sync_all()`.
 //! The error message explicitly states whether "the original bytes were restored" or, if the
 //! restore itself failed, "the file may be in a mixed state".
 
 use crate::extract::{check_archive, zip_corrupted_ranges, ExtractError, Integrity};
 use std::path::Path;
 
+/// Maximum total size of damaged spans permitted for in-memory repair (256 MiB).
+pub const MAX_REPAIR_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+
 /// Test-only injection hook to simulate mid-loop write failure.
 #[doc(hidden)]
+#[cfg(debug_assertions)]
 pub static INJECT_WRITE_FAILURE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 /// Test-only injection hook to simulate rollback failure.
-///
-/// Present only in debug builds, which is where tests run: a release binary has no switch
-/// that can make a rollback fail on purpose.
+#[doc(hidden)]
 #[cfg(debug_assertions)]
 pub static INJECT_ROLLBACK_FAILURE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Test-only injection hook to simulate panic after write.
+#[doc(hidden)]
+#[cfg(debug_assertions)]
+pub static INJECT_PANIC_AFTER_WRITE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 /// Typed errors that can occur during ZIP partial repair.
@@ -77,6 +85,15 @@ pub enum RepairError {
         expected: usize,
         /// Actual received byte length.
         received: usize,
+    },
+
+    /// Damaged byte spans exceed the in-memory repair limit.
+    #[error("damaged span or total damaged bytes ({requested} bytes) exceeds repair limit of {limit} bytes: download the file again")]
+    SpanTooLarge {
+        /// Requested or total span bytes.
+        requested: u64,
+        /// Maximum permitted repair bytes.
+        limit: u64,
     },
 
     /// A write error occurred while applying repaired ranges.
@@ -136,6 +153,30 @@ pub async fn repair_archive(
 
         if integrity == Integrity::Ok {
             return Ok(0);
+        }
+    }
+
+    // Refuse damaged spans exceeding MAX_REPAIR_TOTAL_BYTES before buffering or writing.
+    let mut total_span_bytes: u64 = 0;
+    for &(start, end) in &ranges {
+        if start > end {
+            return Err(RepairError::Extract(ExtractError::Corrupted(
+                "invalid byte range: start > end".to_string(),
+            )));
+        }
+        let span_len = end - start + 1;
+        if span_len > MAX_REPAIR_TOTAL_BYTES {
+            return Err(RepairError::SpanTooLarge {
+                requested: span_len,
+                limit: MAX_REPAIR_TOTAL_BYTES,
+            });
+        }
+        total_span_bytes = total_span_bytes.saturating_add(span_len);
+        if total_span_bytes > MAX_REPAIR_TOTAL_BYTES {
+            return Err(RepairError::SpanTooLarge {
+                requested: total_span_bytes,
+                limit: MAX_REPAIR_TOTAL_BYTES,
+            });
         }
     }
 
@@ -231,63 +272,93 @@ pub async fn repair_archive(
             original_ranges.push((*start_offset, orig_buf));
         }
 
-        // 2. Write new ranges with positioned writes
-        for (idx, (start_offset, data)) in buffered_ranges.iter().enumerate() {
-            if INJECT_WRITE_FAILURE.load(std::sync::atomic::Ordering::SeqCst) && idx > 0 {
+        // 2. Wrap write + verify body with catch_unwind to ensure rollback on panic
+        let write_and_verify_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            || -> Result<(), RepairError> {
+                for (_idx, (start_offset, data)) in buffered_ranges.iter().enumerate() {
+                    #[cfg(debug_assertions)]
+                    if INJECT_WRITE_FAILURE.load(std::sync::atomic::Ordering::SeqCst) && _idx > 0 {
+                        let rollback_msg = match rollback(&file, &original_ranges) {
+                            Ok(()) => "the original bytes were restored",
+                            Err(_) => "the file may be in a mixed state",
+                        };
+                        return Err(RepairError::WriteFailed {
+                            message: format!("simulated write failure; {rollback_msg}"),
+                        });
+                    }
+
+                    if let Err(write_err) = file.write_all_at(data, *start_offset) {
+                        let rollback_msg = match rollback(&file, &original_ranges) {
+                            Ok(()) => "the original bytes were restored",
+                            Err(_) => "the file may be in a mixed state",
+                        };
+                        return Err(RepairError::WriteFailed {
+                            message: format!("write failed: {write_err}; {rollback_msg}"),
+                        });
+                    }
+                }
+
+                if let Err(sync_err) = file.sync_all() {
+                    let rollback_msg = match rollback(&file, &original_ranges) {
+                        Ok(()) => "the original bytes were restored",
+                        Err(_) => "the file may be in a mixed state",
+                    };
+                    return Err(RepairError::WriteFailed {
+                        message: format!("sync failed: {sync_err}; {rollback_msg}"),
+                    });
+                }
+
+                #[cfg(debug_assertions)]
+                if INJECT_PANIC_AFTER_WRITE.load(std::sync::atomic::Ordering::SeqCst) {
+                    panic!("simulated panic after write");
+                }
+
+                // 3. Re-run check_archive and require Integrity::Ok
+                let search = crate::postprocess::engine_search_path();
+                let integrity = check_archive(&target_path, pass.as_deref(), &search);
+                if integrity != Integrity::Ok {
+                    let rollback_msg = match rollback(&file, &original_ranges) {
+                        Ok(()) => "the original bytes were restored",
+                        Err(_) => "the file may be in a mixed state",
+                    };
+                    let detail = match integrity {
+                        Integrity::Corrupted { message } => message,
+                        Integrity::Unsupported => "unsupported archive format".to_string(),
+                        Integrity::Skipped { reason } => reason,
+                        Integrity::Ok => unreachable!(),
+                    };
+                    return Err(RepairError::PostWriteVerificationFailed {
+                        message: format!("verification failed: {detail}; {rollback_msg}"),
+                    });
+                }
+
+                Ok(())
+            },
+        ));
+
+        match write_and_verify_result {
+            Ok(inner_res) => inner_res,
+            Err(panic_payload) => {
+                let panic_msg = if let Some(s) = panic_payload.downcast_ref::<&str>() {
+                    (*s).to_string()
+                } else if let Some(s) = panic_payload.downcast_ref::<String>() {
+                    s.clone()
+                } else {
+                    "unknown panic".to_string()
+                };
                 let rollback_msg = match rollback(&file, &original_ranges) {
                     Ok(()) => "the original bytes were restored",
                     Err(_) => "the file may be in a mixed state",
                 };
-                return Err(RepairError::WriteFailed {
-                    message: format!("simulated write failure; {rollback_msg}"),
-                });
-            }
-
-            if let Err(write_err) = file.write_all_at(data, *start_offset) {
-                let rollback_msg = match rollback(&file, &original_ranges) {
-                    Ok(()) => "the original bytes were restored",
-                    Err(_) => "the file may be in a mixed state",
-                };
-                return Err(RepairError::WriteFailed {
-                    message: format!("write failed: {write_err}; {rollback_msg}"),
-                });
+                Err(RepairError::WriteFailed {
+                    message: format!("panic occurred during repair: {panic_msg}; {rollback_msg}"),
+                })
             }
         }
-
-        if let Err(sync_err) = file.sync_all() {
-            let rollback_msg = match rollback(&file, &original_ranges) {
-                Ok(()) => "the original bytes were restored",
-                Err(_) => "the file may be in a mixed state",
-            };
-            return Err(RepairError::WriteFailed {
-                message: format!("sync failed: {sync_err}; {rollback_msg}"),
-            });
-        }
-
-        // 3. Re-run check_archive and require Integrity::Ok
-        let search = crate::postprocess::engine_search_path();
-        let integrity = check_archive(&target_path, pass.as_deref(), &search);
-        if integrity != Integrity::Ok {
-            let rollback_msg = match rollback(&file, &original_ranges) {
-                Ok(()) => "the original bytes were restored",
-                Err(_) => "the file may be in a mixed state",
-            };
-            let detail = match integrity {
-                Integrity::Corrupted { message } => message,
-                Integrity::Unsupported => "unsupported archive format".to_string(),
-                Integrity::Skipped { reason } => reason,
-                Integrity::Ok => unreachable!(),
-            };
-            return Err(RepairError::PostWriteVerificationFailed {
-                message: format!("verification failed: {detail}; {rollback_msg}"),
-            });
-        }
-
-        Ok(())
     })
     .await
     .map_err(|err| RepairError::WriteFailed {
-        message: format!("blocking task panicked: {err}; the file may be in a mixed state"),
+        message: format!("blocking task could not run: {err}; the file may be in a mixed state"),
     })??;
 
     Ok(repaired_count)
