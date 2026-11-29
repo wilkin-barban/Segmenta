@@ -48,7 +48,7 @@ Versión: **0.7.0**, sin tag ni release hasta cerrar el hito.
 - [x] T3 (a) — Device code / OAuth con polling para los proveedores que lo ofrecen, y `segmenta debrid login` (S1) — ruta: `segmenta-core`, `segmenta-cli` — commit: `23cca14`, ver L8.
 - [x] T4 — `debrid_accounts` (migración aditiva), prioridad y resolución centralizada en `manager.rs` con `direct: true` (S2) — ruta: `segmenta-daemon` — commit: ver L9.
 - [x] T5 — `torrent_via_debrid`: alta remota, polling de progreso, descarga por HTTP y limpieza (S3) — ruta: `segmenta-daemon` — commit: `eb03124` + ver L10/L13.
-- [ ] T6 — Verificación de integridad al finalizar (zip en Rust, `7z t` para el resto) con umbral y comprobación bajo demanda (S4) — ruta: `segmenta-daemon` — commit: pendiente.
+- [x] T6 — Verificación de integridad al finalizar (zip en Rust, `7z t` para el resto) con umbral y comprobación bajo demanda (S4) — ruta: `segmenta-daemon` — commit: `b813061` + `d61438b`.
 - [ ] T7 — Reparación parcial de ZIP por `Range` + `If-Range` conservando cabeceras y segmentos (S4) — ruta: `segmenta-daemon` — commit: pendiente.
 - [ ] T8 — Contraseñas MRU en keyring y diálogo interactivo cuando ninguna abre (S5) — ruta: `segmenta-daemon`, `segmenta-gui` — commit: pendiente.
 - [ ] T9 — Política de carpeta y envío del origen a la Papelera XDG (S5) — ruta: `segmenta-daemon` — commit: pendiente.
@@ -146,3 +146,9 @@ Versión: **0.7.0**, sin tag ni release hasta cerrar el hito.
   - Flag `torrent_via_debrid` (por defecto **off**): con el flag apagado, un magnet sigue yendo a librqbit; hay prueba de que el camino debrid no se toca.
   - Nueve pruebas herméticas: recorrido completo Queued→Downloading→Ready, sink que falla deja el remoto intacto, proveedor vencido corta el polling, `UnknownState` no cuelga, vencimiento por reloj inyectado y el flag apagado.
   - **Pendiente declarado**: confirmar la finalización local de esas descargas para habilitar el borrado remoto. Queda como unidad de seguimiento; no se activa la limpieza destructiva hasta tener esa señal.
+
+- L14 — T6 cerrado: verificación de integridad al finalizar y bajo demanda. `.zip` se valida **en Rust puro** leyendo cada entrada hacia `std::io::sink()` (cero bytes escritos); `.7z/.rar/.001` van por `7z t -y` con salida acotada. Ajustes nuevos `archive_verify_on_finish` (on por defecto) y `archive_verify_threshold_bytes` (4 GiB), y RPC `archive.check` con ruta absoluta obligatoria.
+  - **Las tres decisiones que lo hacen seguro**: (1) un ZIP con contraseña es `Unsupported`, no `Corrupted` —decirle «roto» a un archivo protegido es un diagnóstico falso—; (2) si el **chequeo mismo** falla (panic del hilo, archivo ilegible, timeout de `7z`) el resultado es `Corrupted`, nunca `Ok`: ante la duda no se toca el archivo; (3) un veredicto corrupto bloquea extracción y borrado con `if !is_corrupted && extract_archive`, publica `archive_corrupted` y deja el archivo intacto.
+  - Pruebas: ZIP real y ZIP con un byte alterado (verificando además que el directorio temporal **queda igual**), stub de `7z` con salida 0 y distinta de 0, herramienta ausente, RPC con ruta relativa e inexistente, y umbral probado en los dos sentidos (arriba no se invoca la herramienta; abajo sí). Trece pruebas en `extract`.
+  - Verificador independiente: **6/6 PASS**, con la conclusión «no path exists that can modify or remove the user's archive on a corrupted or failed verdict».
+  - El gate encontró además un test ajeno que ya no aguantaba la carga: el arnés de `remote.rs` esperaba 10 s el socket y el daemon ahora genera material TLS al arrancar. Subido a 60 s (`d61438b`).
