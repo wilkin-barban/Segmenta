@@ -3,6 +3,12 @@
 //! Every test drives a stub extractor, so nothing depends on a real `7z` or `unzip`
 //! being installed on the machine that runs the suite.
 
+// These tests mutate process-wide state (PATH and environment) and serialize themselves on
+// `SERIAL`. The guard is deliberately held across awaits so no other test in this binary runs
+// while a stub answers as an extractor; the lint that flags it is about blocking a shared
+// runtime, and a test binary owns its own.
+#![allow(clippy::await_holding_lock)]
+
 use segmenta_core::testserver::{RangeServer, ServerConfig};
 use segmenta_daemon::events::EventBus;
 use segmenta_daemon::extract::{check_archive, extract, is_archive, Extraction, Integrity};
