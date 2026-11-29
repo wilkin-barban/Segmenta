@@ -49,7 +49,7 @@ Versión: **0.7.0**, sin tag ni release hasta cerrar el hito.
 - [x] T4 — `debrid_accounts` (migración aditiva), prioridad y resolución centralizada en `manager.rs` con `direct: true` (S2) — ruta: `segmenta-daemon` — commit: ver L9.
 - [x] T5 — `torrent_via_debrid`: alta remota, polling de progreso, descarga por HTTP y limpieza (S3) — ruta: `segmenta-daemon` — commit: `eb03124` + ver L10/L13.
 - [x] T6 — Verificación de integridad al finalizar (zip en Rust, `7z t` para el resto) con umbral y comprobación bajo demanda (S4) — ruta: `segmenta-daemon` — commit: `b813061` + `d61438b`.
-- [ ] T7 — Reparación parcial de ZIP por `Range` + `If-Range` conservando cabeceras y segmentos (S4) — ruta: `segmenta-daemon` — commit: pendiente.
+- [x] T7 — Reparación parcial de ZIP por `Range` + `If-Range` conservando cabeceras y segmentos (S4) — ruta: `segmenta-daemon` — commit: ver L15.
 - [ ] T8 — Contraseñas MRU en keyring y diálogo interactivo cuando ninguna abre (S5) — ruta: `segmenta-daemon`, `segmenta-gui` — commit: pendiente.
 - [ ] T9 — Política de carpeta y envío del origen a la Papelera XDG (S5) — ruta: `segmenta-daemon` — commit: pendiente.
 - [ ] T10 — Árbol de archivos del torrent en probe/alta, con tamaños y colisiones (S6) — ruta: `segmenta-daemon`, `segmenta-gui` — commit: pendiente.
@@ -152,3 +152,11 @@ Versión: **0.7.0**, sin tag ni release hasta cerrar el hito.
   - Pruebas: ZIP real y ZIP con un byte alterado (verificando además que el directorio temporal **queda igual**), stub de `7z` con salida 0 y distinta de 0, herramienta ausente, RPC con ruta relativa e inexistente, y umbral probado en los dos sentidos (arriba no se invoca la herramienta; abajo sí). Trece pruebas en `extract`.
   - Verificador independiente: **6/6 PASS**, con la conclusión «no path exists that can modify or remove the user's archive on a corrupted or failed verdict».
   - El gate encontró además un test ajeno que ya no aguantaba la carga: el arnés de `remote.rs` esperaba 10 s el socket y el daemon ahora genera material TLS al arrancar. Subido a 60 s (`d61438b`).
+
+- L15 — T7 cerrado: reparación parcial de ZIP. `zip_corrupted_ranges` recorre el directorio central y devuelve el **span exacto** de cada entrada con CRC fallido (`header_offset + 30 + nombre + extra` hasta `+ compressed_size - 1`); la reparación pide cada rango con `Range` + `If-Range` y **exige `206`**.
+  - **Invariante de seguridad**: el archivo se abre para escritura **sólo después** de que todos los rangos llegaron con la longitud exacta y quedaron en memoria. `200 OK`, cualquier otro estado, cuerpo corto o error de red abortan **antes** de tocar nada.
+  - **Rollback**: antes de escribir se capturan los bytes **originales** de esos mismos spans; si una escritura falla o el rechequeo posterior no da `Ok`, se restauran los originales con escrituras posicionadas y `sync_all()`. El error distingue «se restauraron los bytes originales» de «el archivo puede estar en estado mixto», porque son dos situaciones distintas para el usuario.
+  - Sacrificio de espacio acotado: se retiene en memoria el doble de los rangos dañados (originales + nuevos), nunca el archivo entero.
+  - Pruebas (10): rango calculado y reparación exitosa, `200 OK` con hash idéntico antes y después, fallo de red y cuerpo corto sin escritura, dos variantes de RPC, destino no escribible, rollback por rechequeo fallido, rollback por escritura fallida, y **fallo del propio rollback** reportando estado mixto.
+  - El hook de inyección de fallo vive bajo `cfg(debug_assertions)`: un binario de release no tiene un interruptor que haga fallar un rollback a propósito.
+  - Verificador independiente 6/6 antes del commit; su observación sobre los dos estados intermedios posibles es la que motivó el rollback.

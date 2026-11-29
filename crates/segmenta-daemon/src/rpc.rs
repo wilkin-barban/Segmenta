@@ -730,3 +730,26 @@ pub struct ArchiveCheckParams {
     #[serde(default)]
     pub password: Option<String>,
 }
+
+/// Parameters of `archive.repair`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ArchiveRepairParams {
+    /// Task identifier to look up metadata in the store.
+    #[serde(default)]
+    pub task_id: Option<String>,
+    /// Archive path on disk (on-demand repair).
+    #[serde(default)]
+    pub path: Option<String>,
+    /// Source URL (on-demand repair).
+    #[serde(default)]
+    pub url: Option<String>,
+    /// Optional validator ETag.
+    #[serde(default)]
+    pub etag: Option<String>,
+    /// Optional validator Last-Modified.
+    #[serde(default)]
+    pub last_modified: Option<String>,
+    /// Optional password to open an encrypted archive.
+    #[serde(default)]
+    pub password: Option<String>,
+}

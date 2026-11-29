@@ -25,13 +25,13 @@ use crate::events::EventBus;
 use crate::ipc::{hello_result, RpcHandler};
 use crate::postprocess::{HookOptions, HookRun, HookTarget};
 use crate::rpc::{
-    AddDownloadParams, ArchiveCheckParams, CancelParams, ChecksumParam, DebridResolveParams,
-    DebridTokenParams, DeleteManyParams, DeleteParams, DownloadView, GalleryAddParams, ListParams,
-    MediaAddParams, MediaProbeParams, MediaStatusParams, PackageAssignParams, PackageCreateParams,
-    PackageIdParams, PackageRenameParams, QueueCreateParams, QueueRemoveParams,
-    QueueScheduleParams, RemoteEnableParams, RpcError, RssCheckParams, RssFeedAddParams,
-    RssFeedIdParams, SegmentView, SiteLoginOriginParams, SiteLoginSetParams, SiteRuleIdParams,
-    SiteRuleParams, TaskIdParams,
+    AddDownloadParams, ArchiveCheckParams, ArchiveRepairParams, CancelParams, ChecksumParam,
+    DebridResolveParams, DebridTokenParams, DeleteManyParams, DeleteParams, DownloadView,
+    GalleryAddParams, ListParams, MediaAddParams, MediaProbeParams, MediaStatusParams,
+    PackageAssignParams, PackageCreateParams, PackageIdParams, PackageRenameParams,
+    QueueCreateParams, QueueRemoveParams, QueueScheduleParams, RemoteEnableParams, RpcError,
+    RssCheckParams, RssFeedAddParams, RssFeedIdParams, SegmentView, SiteLoginOriginParams,
+    SiteLoginSetParams, SiteRuleIdParams, SiteRuleParams, TaskIdParams,
 };
 use crate::scheduler::{resolve_schedule, Clock, LocalClock, QueueSchedule};
 use crate::secrets::SecretStore;
@@ -2608,6 +2608,64 @@ impl Manager {
         Ok(json!({
             "status": status,
             "message": message,
+        }))
+    }
+
+    async fn archive_repair(&self, params: ArchiveRepairParams) -> Result<Value, RpcError> {
+        let (task_id, path_buf, url, etag, last_modified) = if let Some(tid) = params.task_id {
+            let record = self
+                .store
+                .get(&tid)
+                .map_err(|err| RpcError::internal(format!("store error: {err}")))?
+                .ok_or_else(|| RpcError::task_not_found(&tid))?;
+            let path = PathBuf::from(&record.final_path);
+            let url = record.final_url.unwrap_or(record.url);
+            (Some(tid), path, url, record.etag, record.last_modified)
+        } else {
+            let path_str = params.path.ok_or_else(|| {
+                RpcError::invalid_params("either task_id or path must be provided")
+            })?;
+            let path = PathBuf::from(path_str);
+            let url = params.url.ok_or_else(|| {
+                RpcError::invalid_params("url must be provided for on-demand repair")
+            })?;
+            (None, path, url, params.etag, params.last_modified)
+        };
+
+        if !path_buf.is_absolute() {
+            return Err(RpcError::invalid_params("path must be absolute"));
+        }
+        if !path_buf.exists() {
+            return Err(RpcError::invalid_params(format!(
+                "path `{}` does not exist",
+                path_buf.display()
+            )));
+        }
+
+        let repaired_count = crate::ziprepair::repair_archive(
+            &path_buf,
+            &url,
+            etag.as_deref(),
+            last_modified.as_deref(),
+            params.password.as_deref(),
+        )
+        .await
+        .map_err(|err| RpcError::new(1014, "ARCHIVE_REPAIR_FAILED", err.to_string()))?;
+
+        self.bus.publish(
+            "archive_repaired",
+            task_id.as_deref(),
+            json!({
+                "task_id": task_id,
+                "path": path_buf.to_string_lossy(),
+                "repaired_ranges": repaired_count,
+            }),
+        );
+
+        Ok(json!({
+            "status": "ok",
+            "path": path_buf.to_string_lossy(),
+            "repaired_ranges": repaired_count,
         }))
     }
 
@@ -5418,6 +5476,11 @@ impl RpcHandler for Manager {
                     let parsed: ArchiveCheckParams = serde_json::from_value(parse(params)?)
                         .map_err(|err| RpcError::invalid_params(err.to_string()))?;
                     self.archive_check(parsed).await
+                }
+                "archive.repair" => {
+                    let parsed: ArchiveRepairParams = serde_json::from_value(parse(params)?)
+                        .map_err(|err| RpcError::invalid_params(err.to_string()))?;
+                    self.archive_repair(parsed).await
                 }
                 other => Err(RpcError::method_not_found(other)),
             }

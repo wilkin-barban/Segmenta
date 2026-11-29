@@ -57,6 +57,23 @@ pub enum Integrity {
     },
 }
 
+/// Failure during archive extraction or inspection.
+#[derive(Debug, thiserror::Error)]
+pub enum ExtractError {
+    /// Filesystem failure.
+    #[error("io: {0}")]
+    Io(#[from] std::io::Error),
+    /// Zip parsing failure.
+    #[error("zip: {0}")]
+    Zip(#[from] zip::result::ZipError),
+    /// Archive format or feature unsupported.
+    #[error("unsupported archive: {0}")]
+    Unsupported(String),
+    /// Archive is corrupted.
+    #[error("corrupted archive: {0}")]
+    Corrupted(String),
+}
+
 /// What happened to one archive.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Extraction {
@@ -373,6 +390,78 @@ fn check_zip(archive: &Path, password: Option<&str>) -> Integrity {
     }
 
     Integrity::Ok
+}
+
+/// Return byte ranges `(start, end)` (inclusive) of corrupted entries in a ZIP archive.
+///
+/// Walks the central directory, computes each entry's data span:
+/// `local header offset + 30 + filename_len + extra_len ..= local header offset + 30 + filename_len + extra_len + compressed_size - 1`
+/// and returns the spans of the entries whose CRC check fails. An entry that cannot be
+/// read at all is reported, not skipped.
+pub fn zip_corrupted_ranges(path: &Path) -> Result<Vec<(u64, u64)>, ExtractError> {
+    let file = std::fs::File::open(path)?;
+    let mut zip = match zip::ZipArchive::new(file) {
+        Ok(zip) => zip,
+        Err(zip::result::ZipError::UnsupportedArchive(msg)) => {
+            return Err(ExtractError::Unsupported(msg.to_string()));
+        }
+        Err(err) => {
+            return Err(ExtractError::Corrupted(format!(
+                "invalid zip archive `{}`: {err}",
+                name_of(path)
+            )));
+        }
+    };
+
+    let password = std::env::var("SEGMENTA_EXTRACT_PASSWORD")
+        .ok()
+        .filter(|v| !v.is_empty());
+
+    let mut ranges = Vec::new();
+
+    for i in 0..zip.len() {
+        let mut entry = match password.as_deref() {
+            Some(pass) => match zip.by_index_decrypt(i, pass.as_bytes()) {
+                Ok(Ok(file)) => file,
+                Ok(Err(_invalid_password)) => {
+                    return Err(ExtractError::Unsupported("invalid password".to_string()));
+                }
+                Err(zip::result::ZipError::UnsupportedArchive(msg)) => {
+                    return Err(ExtractError::Unsupported(msg.to_string()));
+                }
+                Err(err) => {
+                    return Err(ExtractError::Corrupted(format!(
+                        "cannot read zip entry {i}: {err}"
+                    )));
+                }
+            },
+            None => match zip.by_index(i) {
+                Ok(file) => file,
+                Err(zip::result::ZipError::UnsupportedArchive(msg)) => {
+                    return Err(ExtractError::Unsupported(msg.to_string()));
+                }
+                Err(err) => {
+                    return Err(ExtractError::Corrupted(format!(
+                        "cannot read zip entry {i}: {err}"
+                    )));
+                }
+            },
+        };
+
+        let compressed_size = entry.compressed_size();
+        let data_start = entry.data_start();
+
+        let mut sink = std::io::sink();
+        let read_result = std::io::copy(&mut entry, &mut sink);
+
+        if read_result.is_err() && compressed_size > 0 {
+            let data_end = data_start + compressed_size - 1;
+            ranges.push((data_start, data_end));
+        }
+    }
+
+    ranges.sort_by_key(|r| r.0);
+    Ok(ranges)
 }
 
 fn check_seven_zip(archive: &Path, password: Option<&str>, search: &[PathBuf]) -> Integrity {
