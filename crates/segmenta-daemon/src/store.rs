@@ -571,6 +571,21 @@ pub struct Settings {
     pub antivirus_quarantine_dir: String,
     /// UI appearance: `system`, `light` or `dark` (S22).
     pub appearance: String,
+    /// Where video downloads get their cookies: `none`, `browser` or `file`.
+    pub video_cookies_source: String,
+    /// Browser `yt-dlp` reads cookies from when the source is `browser`
+    /// (a yt-dlp browser name: `chrome`, `chromium`, `firefox`, ...).
+    pub video_cookies_browser: String,
+    /// Netscape cookies file used when the source is `file`. Only the path is
+    /// stored; the file contents never pass through the daemon.
+    pub video_cookies_file: String,
+    /// Subtitles for video downloads: `off`, `download` or `embed`.
+    pub video_subtitles_mode: String,
+    /// `--sub-langs` patterns for subtitle downloads, comma separated.
+    pub video_subtitles_lang: String,
+    /// Preferred audio language for video and audio downloads (a language
+    /// code such as `es` or `es-419`); empty is no preference.
+    pub video_audio_lang: String,
 }
 
 impl Default for Settings {
@@ -627,6 +642,12 @@ impl Default for Settings {
             antivirus_timeout_secs: DEFAULT_ANTIVIRUS_TIMEOUT_SECS,
             antivirus_quarantine_dir: default_quarantine_dir(),
             appearance: "system".to_string(),
+            video_cookies_source: "none".to_string(),
+            video_cookies_browser: "chromium".to_string(),
+            video_cookies_file: String::new(),
+            video_subtitles_mode: "off".to_string(),
+            video_subtitles_lang: "es.*,en.*".to_string(),
+            video_audio_lang: String::new(),
         }
     }
 }
@@ -756,6 +777,12 @@ pub const SETTING_KEYS: &[&str] = &[
     "antivirus_timeout_secs",
     "antivirus_quarantine_dir",
     "appearance",
+    "video_cookies_source",
+    "video_cookies_browser",
+    "video_cookies_file",
+    "video_subtitles_mode",
+    "video_subtitles_lang",
+    "video_audio_lang",
 ];
 
 /// The 24-extension default persisted by 0.1.0.
@@ -795,6 +822,35 @@ fn upgraded_capture_list(legacy: &[&str]) -> Vec<String> {
         }
     }
     upgraded
+}
+
+/// Whether a `--sub-langs` value is a sane comma separated pattern list.
+///
+/// yt-dlp treats each entry as a regular expression matched against the subtitle
+/// language code; the settings boundary accepts the characters those patterns
+/// are made of and rejects anything that could smuggle an extra argument.
+pub fn valid_subtitle_langs(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value.split(',').all(|token| {
+            !token.is_empty()
+                && token.chars().all(|c| {
+                    c.is_ascii_alphanumeric()
+                        || matches!(c, '.' | '*' | '+' | '?' | '|' | '-' | '^' | '$')
+                })
+        })
+}
+
+/// Whether a value is a plain language code (`es`, `eng`, `es-419`, `pt-BR`).
+pub fn valid_language_code(value: &str) -> bool {
+    let mut parts = value.split('-');
+    let language = parts.next().unwrap_or_default();
+    if !(2..=3).contains(&language.len()) || !language.chars().all(|c| c.is_ascii_alphabetic()) {
+        return false;
+    }
+    parts.all(|part| {
+        (2..=8).contains(&part.len()) && part.chars().all(|c| c.is_ascii_alphanumeric())
+    })
 }
 
 /// Parse an `HH:MM` value into minutes since midnight.
@@ -997,6 +1053,59 @@ impl Settings {
         if !matches!(self.appearance.as_str(), "system" | "light" | "dark") {
             return Err(StoreError::Invalid(
                 "appearance must be system, light or dark".to_string(),
+            ));
+        }
+        // Video download options (Fase 1): the daemon resolves these into yt-dlp
+        // arguments, so an unknown token must fail here and not at download time.
+        if !matches!(
+            self.video_cookies_source.as_str(),
+            "none" | "browser" | "file"
+        ) {
+            return Err(StoreError::Invalid(
+                "video_cookies_source must be none, browser or file".to_string(),
+            ));
+        }
+        if !self.video_cookies_browser.is_empty()
+            && !matches!(
+                self.video_cookies_browser.as_str(),
+                "brave"
+                    | "chrome"
+                    | "chromium"
+                    | "edge"
+                    | "firefox"
+                    | "opera"
+                    | "safari"
+                    | "vivaldi"
+                    | "whale"
+            )
+        {
+            return Err(StoreError::Invalid(
+                "video_cookies_browser must be a browser yt-dlp can read cookies from".to_string(),
+            ));
+        }
+        if !self.video_cookies_file.is_empty() && !Path::new(&self.video_cookies_file).is_absolute()
+        {
+            return Err(StoreError::Invalid(
+                "video_cookies_file must be an absolute path".to_string(),
+            ));
+        }
+        if !matches!(
+            self.video_subtitles_mode.as_str(),
+            "off" | "download" | "embed"
+        ) {
+            return Err(StoreError::Invalid(
+                "video_subtitles_mode must be off, download or embed".to_string(),
+            ));
+        }
+        if !valid_subtitle_langs(&self.video_subtitles_lang) {
+            return Err(StoreError::Invalid(
+                "video_subtitles_lang must be comma separated language patterns such as es.*,en.*"
+                    .to_string(),
+            ));
+        }
+        if !self.video_audio_lang.is_empty() && !valid_language_code(&self.video_audio_lang) {
+            return Err(StoreError::Invalid(
+                "video_audio_lang must be a language code such as es or es-419".to_string(),
             ));
         }
         if !matches!(self.proxy_mode.as_str(), "system" | "none" | "manual") {

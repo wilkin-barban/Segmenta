@@ -552,13 +552,86 @@ pub fn parse_probe_json(info: &Value, kind: &str) -> Result<ProbeOutcome, MediaE
 /// Classify a `yt-dlp` failure into a stable media error.
 pub fn classify_backend_failure(stderr: &str, status: Option<i32>) -> MediaError {
     let lowered = stderr.to_lowercase();
+    // The cookie database could not be read: the browser is usually open and
+    // holding it locked. This must win over the generic branches below, whose
+    // text would send the user somewhere useless.
+    if (lowered.contains("cookie")
+        && (lowered.contains("could not copy")
+            || lowered.contains("decrypt")
+            || lowered.contains("database")))
+        || lowered.contains("database is locked")
+        || lowered.contains("unable to open database")
+    {
+        return MediaError::backend(
+            "Segmenta could not read the browser cookies (the browser may be open and locking its cookie database); close the browser completely and try again, or use a cookies file in Preferences \u{2192} Video",
+        );
+    }
+    // The anti-bot wall: only a signed-in session gets past it, which is what
+    // the browser cookies are for. Checked before the sign-in branch because
+    // the message itself says "sign in to confirm".
+    if lowered.contains("confirm you're not a bot")
+        || lowered.contains("sign in to confirm")
+        || lowered.contains("not a bot")
+    {
+        return MediaError::not_public(
+            "the site asks to confirm you are not a bot; enable the browser cookies in Preferences \u{2192} Video so yt-dlp can use your signed-in session, then try again",
+        );
+    }
+    if lowered.contains("not available in your country")
+        || lowered.contains("not made this video available in your country")
+        || lowered.contains("geo-restricted")
+        || lowered.contains("geographic area")
+    {
+        return MediaError::not_public(
+            "the video is not available in your country (the uploader geo-restricted it); Segmenta cannot download it from this network",
+        );
+    }
+    if lowered.contains("video unavailable")
+        || lowered.contains("video is unavailable")
+        || lowered.contains("no longer available")
+        || lowered.contains("has been removed")
+        || lowered.contains("account associated with this video has been terminated")
+    {
+        return MediaError::not_public(
+            "the video is unavailable: it was removed, or the account that published it was closed",
+        );
+    }
+    if lowered.contains("drm") {
+        return MediaError::not_public("the media is protected with DRM and cannot be downloaded");
+    }
+    if lowered.contains("premieres in")
+        || lowered.contains("this live event")
+        || lowered.contains("is currently live")
+    {
+        return MediaError::not_public(
+            "live and premiere streams are not supported; try again once the broadcast has ended and the video is published",
+        );
+    }
     if lowered.contains("private")
         || lowered.contains("sign in")
         || lowered.contains("confirm your age")
         || lowered.contains("age-restricted")
         || lowered.contains("members-only")
     {
-        return MediaError::not_public("the media is not public");
+        return MediaError::not_public(
+            "the media is not public (private, sign-in, age-restricted or members-only); if you can watch it in your browser, enable the browser cookies in Preferences \u{2192} Video and try again",
+        );
+    }
+    if lowered.contains("requested format is not available")
+        || lowered.contains("no video formats found")
+        || lowered.contains("no formats found")
+    {
+        return MediaError::backend(
+            "no downloadable format was found for this video; try another quality, or enable the browser cookies in Preferences \u{2192} Video if the video needs your session",
+        );
+    }
+    if lowered.contains("ffmpeg is not installed")
+        || lowered.contains("ffprobe is not installed")
+        || (lowered.contains("ffmpeg") && lowered.contains("not found"))
+    {
+        return MediaError::backend(
+            "ffmpeg is required to merge video, audio and subtitles; install it with `sudo apt install ffmpeg`",
+        );
     }
     // A transient 403 from the media host is neither a private video nor a broken
     // backend: YouTube answers 403 for a specific stream and serves it again on the
@@ -653,10 +726,14 @@ pub async fn probe_with(
     url: &str,
     kind: &str,
     limit: Option<usize>,
+    options: &MediaOptions,
 ) -> Result<ProbeOutcome, MediaError> {
     let mut command = Command::new(tool);
     crate::vpn_relay::apply_env_tokio(&mut command);
     command.arg("--no-config").arg("--no-warnings");
+    // A video that needs a session fails the probe before the download is even
+    // queued, so the probe carries the same cookies as the download.
+    command.args(options.cookie_args());
     if crate::vpn_relay::active_url().is_some() {
         command.args(crate::vpn_relay::proxy_args());
     }
@@ -752,6 +829,81 @@ impl MediaTaskKind {
     }
 }
 
+/// Where `yt-dlp` gets the cookies for a media run.
+///
+/// The cookie values themselves never pass through the daemon: `yt-dlp` reads
+/// the browser database or the file at run time, and the plan only carries the
+/// browser name or the file path, so nothing secret reaches the store or the
+/// logs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CookieSource {
+    /// `--cookies-from-browser <name>` (a yt-dlp browser name).
+    Browser(String),
+    /// `--cookies <path>` (a Netscape cookies file the user supplied).
+    File(PathBuf),
+}
+
+/// How subtitles are handled for a video download.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SubtitleMode {
+    /// No subtitle arguments at all.
+    #[default]
+    Off,
+    /// Download the subtitles next to the video, converted to `.srt`.
+    Download,
+    /// Download and embed them into the produced file.
+    Embed,
+}
+
+/// User options applied to every `yt-dlp` run, resolved from the settings by
+/// the manager (Fase 1). Defaults are the historical behaviour: no cookies, no
+/// subtitles, no audio language preference.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MediaOptions {
+    /// Cookies source, when the user enabled one.
+    pub cookies: Option<CookieSource>,
+    /// Subtitle handling for video and playlist downloads.
+    pub subtitles: SubtitleMode,
+    /// `--sub-langs` value, used when subtitles are not [`SubtitleMode::Off`].
+    pub subtitle_langs: String,
+    /// Preferred audio language (a code such as `es`); `None` is no preference.
+    pub audio_lang: Option<String>,
+}
+
+impl MediaOptions {
+    /// The cookie arguments, shared by the probe and the download.
+    pub fn cookie_args(&self) -> Vec<String> {
+        match &self.cookies {
+            Some(CookieSource::Browser(name)) => {
+                vec!["--cookies-from-browser".to_string(), name.clone()]
+            }
+            Some(CookieSource::File(path)) => {
+                vec!["--cookies".to_string(), path.to_string_lossy().into_owned()]
+            }
+            None => Vec::new(),
+        }
+    }
+
+    /// The subtitle arguments for one download run.
+    fn subtitle_args(&self) -> Vec<String> {
+        if self.subtitles == SubtitleMode::Off {
+            return Vec::new();
+        }
+        let mut args: Vec<String> = vec![
+            "--write-subs".to_string(),
+            "--write-auto-subs".to_string(),
+            "--sub-langs".to_string(),
+            self.subtitle_langs.clone(),
+            "--convert-subs".to_string(),
+            "srt".to_string(),
+        ];
+        if self.subtitles == SubtitleMode::Embed {
+            args.push("--embed-subs".to_string());
+        }
+        args
+    }
+}
+
 /// Arguments for one `yt-dlp` download.
 #[derive(Debug, Clone)]
 pub struct DownloadPlan {
@@ -767,6 +919,8 @@ pub struct DownloadPlan {
     pub playlist_limit: usize,
     /// Requested vertical resolution for video mode.
     pub height: Option<u32>,
+    /// Cookies, subtitles and audio language options (Fase 1).
+    pub options: MediaOptions,
 }
 
 /// Preference for muxed (video+audio) formats.
@@ -775,14 +929,33 @@ pub struct DownloadPlan {
 /// mode asks for the best single file that already carries both streams; `18` is the
 /// progressive fallback YouTube still serves.
 pub fn muxed_selector(height: Option<u32>) -> String {
+    muxed_selector_audio(height, None)
+}
+
+/// [`muxed_selector`] with a preferred audio language: the merged pair first
+/// asks for an audio track in that language and falls back to any audio, so a
+/// video whose audio is not in the preferred language still downloads.
+pub fn muxed_selector_audio(height: Option<u32>, audio_lang: Option<&str>) -> String {
     // Muxed first; YouTube increasingly ships video-only DASH, so fall back to a
     // video+audio merge before giving up (`398+251` was the only working pair in the
     // live QA). Plain `b[...]` alone fails with "Requested format is not available".
-    match height {
-        Some(height) => {
+    match (height, audio_lang) {
+        (Some(height), Some(lang)) => format!(
+            "b[height<={height}]/18/bv*[height<={height}]+ba[language^={lang}]/bv*[height<={height}]+ba/b[height<={height}]/best"
+        ),
+        (None, Some(lang)) => format!("b/18/bv*+ba[language^={lang}]/bv*+ba/best"),
+        (Some(height), None) => {
             format!("b[height<={height}]/18/bv*[height<={height}]+ba/b[height<={height}]/best")
         }
-        None => "b/18/bv*+ba/best".to_string(),
+        (None, None) => "b/18/bv*+ba/best".to_string(),
+    }
+}
+
+/// Format selector for audio mode honouring the preferred audio language.
+fn audio_selector(audio_lang: Option<&str>) -> String {
+    match audio_lang {
+        Some(lang) => format!("bestaudio[language^={lang}]/bestaudio/best"),
+        None => "bestaudio/best".to_string(),
     }
 }
 
@@ -821,26 +994,33 @@ impl DownloadPlan {
             "-o".into(),
             self.output.to_string_lossy().into_owned(),
         ];
+        args.extend(self.options.cookie_args());
         match self.kind {
             MediaTaskKind::YoutubeAudio => {
                 args.push("-f".into());
                 args.push(
                     self.format
                         .clone()
-                        .unwrap_or_else(|| "bestaudio/best".to_string()),
+                        .unwrap_or_else(|| audio_selector(self.options.audio_lang.as_deref())),
                 );
                 args.push("--no-playlist".into());
             }
             MediaTaskKind::YoutubeVideo => {
                 args.push("-f".into());
-                args.push(muxed_selector(self.height));
+                args.push(muxed_selector_audio(
+                    self.height,
+                    self.options.audio_lang.as_deref(),
+                ));
                 args.push("--merge-output-format".into());
                 args.push("mp4".into());
                 args.push("--no-playlist".into());
             }
             MediaTaskKind::YoutubePlaylist => {
                 args.push("-f".into());
-                args.push(muxed_selector(self.height));
+                args.push(muxed_selector_audio(
+                    self.height,
+                    self.options.audio_lang.as_deref(),
+                ));
                 args.push("--merge-output-format".into());
                 args.push("mp4".into());
                 args.push("--yes-playlist".into());
@@ -850,6 +1030,12 @@ impl DownloadPlan {
             MediaTaskKind::Hls | MediaTaskKind::Dash => {
                 // Manifests are handled by the native pipeline, not yt-dlp.
             }
+        }
+        if matches!(
+            self.kind,
+            MediaTaskKind::YoutubeVideo | MediaTaskKind::YoutubePlaylist
+        ) {
+            args.extend(self.options.subtitle_args());
         }
         args.push(self.url.clone());
         args
@@ -1292,6 +1478,24 @@ mod tests {
         );
     }
 
+    /// The exact phrasing yt-dlp prints today for a removed video ("This video
+    /// is unavailable", seen live) must not fall through to the raw dump just
+    /// because of the "is" between "video" and "unavailable".
+    #[test]
+    fn this_video_is_unavailable_is_explained() {
+        let err = classify_backend_failure(
+            "ERROR: [youtube] BaW_jenozKc: This video is unavailable",
+            Some(1),
+        );
+        assert_eq!(err.code, 1045);
+        assert!(err.message.contains("unavailable"), "{}", err.message);
+        assert!(
+            !err.message.contains("exit"),
+            "raw dump leaked: {}",
+            err.message
+        );
+    }
+
     /// A transient 403 is reported as retryable, never as "not public".
     #[test]
     fn a_transient_403_is_not_reported_as_a_private_video() {
@@ -1329,11 +1533,142 @@ mod tests {
             format: Some("298".to_string()),
             playlist_limit: 100,
             height: Some(720),
+            options: MediaOptions::default(),
         };
         let args = plan.args();
         let index = args.iter().position(|arg| arg == "-f").expect("-f");
         assert_eq!(args[index + 1], muxed_selector(Some(720)));
         assert!(!args.iter().any(|arg| arg == "298"), "{args:?}");
+    }
+
+    #[test]
+    fn plan_args_carry_cookies_subtitles_and_audio_language() {
+        let plan = DownloadPlan {
+            kind: MediaTaskKind::YoutubeVideo,
+            url: "https://www.youtube.com/watch?v=x".to_string(),
+            output: std::path::PathBuf::from("/tmp/x.mp4"),
+            format: None,
+            playlist_limit: 100,
+            height: Some(720),
+            options: MediaOptions {
+                cookies: Some(CookieSource::Browser("firefox".to_string())),
+                subtitles: SubtitleMode::Embed,
+                subtitle_langs: "es.*,en.*".to_string(),
+                audio_lang: Some("es".to_string()),
+            },
+        };
+        let args = plan.args();
+        let pair = |flag: &str| {
+            args.iter()
+                .position(|arg| arg == flag)
+                .map(|index| args[index + 1].clone())
+        };
+        assert_eq!(
+            pair("--cookies-from-browser").as_deref(),
+            Some("firefox"),
+            "{args:?}"
+        );
+        assert_eq!(
+            pair("--sub-langs").as_deref(),
+            Some("es.*,en.*"),
+            "{args:?}"
+        );
+        assert!(args.iter().any(|arg| arg == "--write-subs"), "{args:?}");
+        assert!(args.iter().any(|arg| arg == "--embed-subs"), "{args:?}");
+        assert_eq!(
+            pair("-f").as_deref(),
+            Some("b[height<=720]/18/bv*[height<=720]+ba[language^=es]/bv*[height<=720]+ba/b[height<=720]/best"),
+            "{args:?}"
+        );
+        // The cookie *values* never enter the plan: only the browser name does.
+        assert!(
+            !args.iter().any(|arg| arg.contains("sessionid")),
+            "{args:?}"
+        );
+    }
+
+    #[test]
+    fn plan_args_with_a_cookies_file_and_download_subtitles() {
+        let plan = DownloadPlan {
+            kind: MediaTaskKind::YoutubeAudio,
+            url: "https://www.youtube.com/watch?v=x".to_string(),
+            output: std::path::PathBuf::from("/tmp/x.m4a"),
+            format: None,
+            playlist_limit: 100,
+            height: None,
+            options: MediaOptions {
+                cookies: Some(CookieSource::File(PathBuf::from("/tmp/cookies.txt"))),
+                subtitles: SubtitleMode::Download,
+                subtitle_langs: "es.*".to_string(),
+                audio_lang: Some("es".to_string()),
+            },
+        };
+        let args = plan.args();
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["--cookies", "/tmp/cookies.txt"]),
+            "{args:?}"
+        );
+        // Audio mode has no subtitles, and the language picks the audio track.
+        assert!(!args.iter().any(|arg| arg == "--write-subs"), "{args:?}");
+        assert!(
+            args.iter()
+                .any(|arg| arg == "bestaudio[language^=es]/bestaudio/best"),
+            "{args:?}"
+        );
+        // A plain plan keeps the historical argument vector untouched.
+        let plain = DownloadPlan {
+            options: MediaOptions::default(),
+            ..plan.clone()
+        };
+        let args = plain.args();
+        assert!(
+            !args.iter().any(|arg| arg.starts_with("--cookies")),
+            "{args:?}"
+        );
+        assert!(args.iter().any(|arg| arg == "bestaudio/best"), "{args:?}");
+    }
+
+    #[test]
+    fn video_failures_are_explained_with_the_way_out() {
+        let bot = classify_backend_failure(
+            "ERROR: [youtube] x: Sign in to confirm you're not a bot",
+            Some(1),
+        );
+        assert_eq!(bot.code, 1045);
+        assert!(bot.message.contains("cookies"), "{}", bot.message);
+
+        let geo = classify_backend_failure(
+            "ERROR: The uploader has not made this video available in your country",
+            Some(1),
+        );
+        assert!(geo.message.contains("country"), "{}", geo.message);
+
+        let format = classify_backend_failure(
+            "ERROR: Requested format is not available. Use --list-formats for a list of available formats",
+            Some(1),
+        );
+        assert!(
+            format.message.contains("another quality"),
+            "{}",
+            format.message
+        );
+
+        let locked = classify_backend_failure(
+            "ERROR: Could not copy Chrome cookie database. See https://github.com/yt-dlp/yt-dlp/issues/7271",
+            Some(1),
+        );
+        assert!(
+            locked.message.contains("close the browser"),
+            "{}",
+            locked.message
+        );
+
+        let drm = classify_backend_failure("ERROR: This video is DRM protected", Some(1));
+        assert!(drm.message.contains("DRM"), "{}", drm.message);
+
+        let gone = classify_backend_failure("ERROR: Video unavailable", Some(1));
+        assert!(gone.message.contains("unavailable"), "{}", gone.message);
     }
 
     #[test]

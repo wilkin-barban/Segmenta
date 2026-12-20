@@ -1503,6 +1503,7 @@ impl Manager {
                 .map(|count| count.max(1) as usize)
                 .unwrap_or(100),
             height,
+            options: self.media_options().unwrap_or_default(),
         })
     }
 
@@ -3971,6 +3972,56 @@ impl Manager {
         RpcError::new(err.code, err.name, err.message)
     }
 
+    /// Resolve the Fase 1 media options from the settings.
+    ///
+    /// The cookie values never pass through here: the browser source only
+    /// names the browser `yt-dlp` reads at run time, and the file source only
+    /// checks that the file the user pointed at still exists, so an add with a
+    /// stale path fails with the way out instead of a raw backend error.
+    fn media_options(&self) -> Result<crate::media::MediaOptions, RpcError> {
+        let settings = self.settings();
+        let cookies = match settings.video_cookies_source.as_str() {
+            "browser" => {
+                let name = if settings.video_cookies_browser.is_empty() {
+                    "chromium"
+                } else {
+                    settings.video_cookies_browser.as_str()
+                };
+                Some(crate::media::CookieSource::Browser(name.to_string()))
+            }
+            "file" => {
+                let path = PathBuf::from(&settings.video_cookies_file);
+                if settings.video_cookies_file.is_empty() || !path.is_file() {
+                    return Err(Self::media_error(crate::media::MediaError::invalid(
+                        "the cookies file does not exist; choose one in Preferences \u{2192} Video or turn cookies off",
+                    )));
+                }
+                Some(crate::media::CookieSource::File(path))
+            }
+            _ => None,
+        };
+        let subtitles = match settings.video_subtitles_mode.as_str() {
+            "download" => crate::media::SubtitleMode::Download,
+            "embed" => crate::media::SubtitleMode::Embed,
+            _ => crate::media::SubtitleMode::Off,
+        };
+        let subtitle_langs = if settings.video_subtitles_lang.is_empty() {
+            "es.*,en.*".to_string()
+        } else {
+            settings.video_subtitles_lang.clone()
+        };
+        let audio_lang = {
+            let lang = settings.video_audio_lang.trim();
+            (!lang.is_empty()).then(|| lang.to_string())
+        };
+        Ok(crate::media::MediaOptions {
+            cookies,
+            subtitles,
+            subtitle_langs,
+            audio_lang,
+        })
+    }
+
     /// `media.probe`: ask the backend for formats without creating a task.
     async fn media_probe(&self, params: MediaProbeParams) -> Result<Value, RpcError> {
         let url = crate::media::validate_media_url_with(
@@ -3982,6 +4033,7 @@ impl Manager {
         let limit = crate::media::clamp_limit(params.limit).map_err(Self::media_error)?;
         let host = url.host_str().unwrap_or_default().to_string();
         if crate::media::is_youtube(&host) {
+            let options = self.media_options()?;
             let tool = crate::media::locate_tool("yt-dlp").map_err(Self::media_error)?;
             let version = crate::media::check_version(&tool).map_err(Self::media_error)?;
             tracing::info!(host = %host, version = %version, "media backend");
@@ -3991,9 +4043,10 @@ impl Manager {
             } else {
                 None
             };
-            let outcome = crate::media::probe_with(&tool, url.as_str(), &kind, probe_limit)
-                .await
-                .map_err(Self::media_error)?;
+            let outcome =
+                crate::media::probe_with(&tool, url.as_str(), &kind, probe_limit, &options)
+                    .await
+                    .map_err(Self::media_error)?;
             tracing::info!(host = %host, kind = %outcome.kind, formats = outcome.formats.len(), "media.probe");
             return serde_json::to_value(outcome)
                 .map_err(|err| RpcError::internal(err.to_string()));
@@ -4033,7 +4086,11 @@ impl Manager {
             // The manifest pipeline resolves the requested height instead of a format id.
             return self.add_stream_task(url, params.height).await;
         }
+        let options = self.media_options()?;
         let tool = crate::media::locate_tool("yt-dlp").map_err(Self::media_error)?;
+        // Same outdated-backend gate as the probe: an add must not discover an
+        // old yt-dlp through an obscure extractor failure.
+        crate::media::check_version(&tool).map_err(Self::media_error)?;
         let kind_hint = if mode == "playlist" {
             "playlist"
         } else {
@@ -4044,7 +4101,7 @@ impl Manager {
         } else {
             None
         };
-        let probe = crate::media::probe_with(&tool, url.as_str(), kind_hint, probe_limit)
+        let probe = crate::media::probe_with(&tool, url.as_str(), kind_hint, probe_limit, &options)
             .await
             .map_err(Self::media_error)?;
 
@@ -4165,6 +4222,7 @@ impl Manager {
             },
             playlist_limit: limit,
             height: params.height,
+            options,
         };
         if is_due {
             self.start_media_task(task_id.clone(), plan, tool, final_path)?;
