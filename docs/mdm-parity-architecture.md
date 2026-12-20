@@ -70,7 +70,7 @@ Antes de introducir módulos nuevos sobre el ecosistema de Segmenta, la evidenci
 
 **Estado actual en Segmenta:**
 - [`netguard.rs`](../crates/segmenta-core/src/netguard.rs) valida la interfaz (`ensure_up`) y [`probe.rs`](../crates/segmenta-core/src/probe.rs) aplica `SO_BINDTODEVICE` en los clientes `reqwest`.
-- Cuando `vpn_interface` está configurada, [`manager.rs`](../crates/segmenta-daemon/src/manager.rs) rechaza explícitamente los torrents (`ERR_VPN_TORRENT_UNSUPPORTED`), mientras que `yt-dlp`, `gallery-dl`, `ffmpeg` y la resolución DNS del sistema operan fuera del control de `SO_BINDTODEVICE`.
+- Cuando `vpn_interface` está configurada, los torrents **ya no se rechazan**: la sesión de `librqbit` se ata a la interfaz (`bind_device_name` cubre DHT, UDP/TCP, trackers y LSD, con LSD y el listener desactivados bajo túnel) y el daemon **pausa los torrents en curso si la interfaz cae** (`pause_torrents_if_vpn_down`), porque una conexión abierta antes de la caída podría seguir viva. Los subprocesos (`yt-dlp`, `gallery-dl`, `ffmpeg`) salen por el relay loopback atado a la interfaz. *(Actualizado en la Fase 4: el texto anterior describía el rechazo de la 0.6.0.)*
 
 **Diseño objetivo (nivel MDM):**
 - **Relay Loopback autenticado para subprocesos (`crates/segmenta-daemon/src/vpn_relay.rs`):**
@@ -132,7 +132,7 @@ Antes de introducir módulos nuevos sobre el ecosistema de Segmenta, la evidenci
 ### 6. Torrents avanzados (`crates/segmenta-daemon/src/torrent.rs`)
 
 **Estado actual en Segmenta:**
-- Sondeo básico de metadatos (`probe_metainfo` con listado de `files`), flag `torrent_sequential` mediante `FileStream` en `librqbit` (prioridad inicial), bloqueo bajo VPN y sin selector de archivos en GUI.
+- Sondeo de metadatos (`probe_metainfo` con listado de `files` y tamaños), `torrent_sequential` mediante un `FileStream` por archivo mantenido abierto (prioridad de cabeza en todo el payload, con interruptor en Preferencias desde la Fase 4), sockets atados a la interfaz VPN en vez de bloqueo, y sin selector de archivos en GUI todavía.
 
 **Diseño objetivo (nivel MDM):**
 - **Selección de archivos en diálogo de alta:** Cuando `torrent.probe` o un magnet resuelve su árbol de archivos, mostrar en GUI un árbol seleccionable con tamaños acumulados, carpeta contenedora opcional y verificación de colisión de rutas con tareas existentes.
@@ -147,7 +147,7 @@ Antes de introducir módulos nuevos sobre el ecosistema de Segmenta, la evidenci
 ### 7. Medios (`yt-dlp`), Galerías (`gallery-dl`) y RSS (`media.rs`, `gallery.rs`, `rss.rs`)
 
 **Estado actual en Segmenta:**
-- `media.rs` descarga VOD/playlists públicos; `gallery.rs` ejecuta `gallery-dl` síncronamente con timeout fijo de 110 s y sin vista en GUI ni deduplicación; `rss.rs` encola solo URLs HTTP/HTTPS.
+- `media.rs` descarga VOD/playlists públicos; `gallery.rs` ejecuta `gallery-dl` síncronamente con timeout fijo de 110 s y sin vista en GUI ni deduplicación; `rss.rs` encolaba solo URLs HTTP/HTTPS; desde la Fase 4 también crea tareas torrent (`.torrent`/`magnet:`, incluido el `<enclosure>`).
 
 **Diseño objetivo (nivel MDM):**
 - **Video avanzado (`media.rs`):**

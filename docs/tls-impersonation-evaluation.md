@@ -74,3 +74,20 @@ pesada, y el propio módulo 7 la quiere opcional.
 El punto 2 de §7 (activar el perfil al detectar un desafío de Cloudflare) necesita primero
 una detección fiable. Sin la feature compilada no tiene sentido cablearla, así que queda
 explícitamente pendiente y no se simula.
+
+## Cierre (Fase 4, 2026-12-20): excepción justificada
+
+La Fase 4 del programa de mejora integral revisó este eje contra el código y lo
+**cierra como seam documentado**, es decir, la ruta 2 de las dos que este documento
+planteaba, con una precisión: no se retira ninguna promesa de la interfaz, porque el
+producto ya dice la verdad en el momento exacto —`settings.update` con
+`tls_profile: "chrome"` se rechaza al guardar con el error que nombra la feature
+faltante, y ningún camino descarga fingiendo una huella que no tiene—.
+
+Motivo: la ruta 1 exige sumar BoringSSL (vía `rquest`) como dependencia opcional, una
+cadena de compilación nueva (CMake/clang) que el propio módulo 7 de SPEC-013 quiso
+opcional y que este documento dejó explícitamente «a decisión del dueño del proyecto».
+Esa autorización no se ha dado; sin ella, la suplantación real no se fuerza. Si el dueño
+la autoriza, la ruta 1 sigue siendo la implementación prevista y este cierre se reabre.
+La activación automática ante desafíos de Cloudflare sigue sin implementarse, por la
+misma razón: sin la feature compilada no hay nada que activar.

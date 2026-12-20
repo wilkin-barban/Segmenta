@@ -38,9 +38,21 @@ En el detalle de una tarea pausada, fallida o pendiente, **Conservar lo descarga
 
 ## Debrid al agregar
 
-Si hay proveedor configurado y con token, el diálogo de alta resuelve el enlace antes de
-encolar. Si el proveedor falla o devuelve algo que no es `https`, se descarga la URL original
-sin mostrar error.
+Desde la Fase 4 la resolución es del **daemon**, no del diálogo: `download.add` resuelve el
+enlace de hoster recorriendo las cuentas habilitadas por prioridad, así que la GUI, la CLI,
+la extensión, el MCP, RSS y Click'n'Load desbloquean igual. Es transparente: sin cuentas,
+con un hoster no resoluble o con el proveedor caído, el alta conserva el enlace original; el
+parámetro `direct: true` salta el paso. El diálogo conserva su costura previa, que ahora es
+redundante pero inocua (el daemon vuelve a intentarlo y cae al enlace ya resuelto).
+
+## Torrents
+
+En Preferencias, el grupo **Torrents** tiene el interruptor **Descarga secuencial**
+(`torrent_sequential`): prioriza las primeras piezas de **cada** archivo del torrent (un
+`FileStream` de librqbit mantenido abierto por archivo, con tope de 64), para poder
+reproducir antes de que termine. Sin el interruptor, las piezas llegan en el orden que
+ofrecen los pares. Con una interfaz VPN configurada, los sockets del torrent se atan a
+ella (`bind_device_name`) y, si la interfaz cae, los torrents en curso se pausan.
 
 En Preferencias, el proveedor se elige entre los cinco que el daemon acepta (RealDebrid,
 AllDebrid, TorBox, Premiumize y MegaDebrid) y **Borrar token** elimina el token guardado

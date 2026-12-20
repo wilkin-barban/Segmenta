@@ -55,7 +55,7 @@ Versión: **0.7.0**, sin tag ni release hasta cerrar el hito.
 - [ ] T10 — Árbol de archivos del torrent en probe/alta, con tamaños y colisiones (S6) — ruta: `segmenta-daemon`, `segmenta-gui` — commit: pendiente.
 - [ ] T11 — Blocklists P2P y trackers públicos sólo para torrents públicos (S6) — ruta: `segmenta-daemon` — commit: pendiente.
 - [ ] T12 — Propiedad estricta de archivos y reproducción mientras descarga, más `segmenta torrent create` (S6) — ruta: `segmenta-daemon`, `segmenta-gui`, `segmenta-cli` — commit: pendiente.
-- [ ] T13 — RSS con `.torrent`/`magnet`, edición de feeds y `last_error`/`last_error_at` (S7) — ruta: `segmenta-daemon`, `segmenta-gui` — commit: pendiente.
+- [ ] T13 — RSS con `.torrent`/`magnet`, edición de feeds y `last_error`/`last_error_at` (S7) — ruta: `segmenta-daemon`, `segmenta-gui` — commit: parcial — torrents y `last_error` cerrados (Fases 3 y 4, ver L16); falta solo la edición de feeds en la GUI.
 - [ ] T14 — Cierre: prueba en host de los binarios release, notas 0.8.0 y gates completos (S8, S9) — ruta: documentación — commit: pendiente.
 
 ## Criterios de aceptación
@@ -160,3 +160,27 @@ Versión: **0.7.0**, sin tag ni release hasta cerrar el hito.
   - Pruebas (10): rango calculado y reparación exitosa, `200 OK` con hash idéntico antes y después, fallo de red y cuerpo corto sin escritura, dos variantes de RPC, destino no escribible, rollback por rechequeo fallido, rollback por escritura fallida, y **fallo del propio rollback** reportando estado mixto.
   - El hook de inyección de fallo vive bajo `cfg(debug_assertions)`: un binario de release no tiene un interruptor que haga fallar un rollback a propósito.
   - Verificador independiente 6/6 antes del commit; su observación sobre los dos estados intermedios posibles es la que motivó el rollback.
+
+- L16 — Revisión de la Fase 4 del programa de mejora integral (2026-12-20, rama
+  `feat/fase4-paridad`): este hito quedó con T1–T7 cerrados y T8–T14 abiertos. La Fase 4
+  cierra lo que tocaba a sus ejes y deja constancia del resto:
+  - **T13 queda parcial**: los feeds crean tareas torrent (`.torrent`, `magnet:` y
+    `<enclosure>`) con el mismo filtro y deduplicación que un enlace directo, y
+    `last_error`/`last_error_at` ya persistían desde la Fase 3. Falta únicamente la
+    **edición de feeds** en `rss_panel.rs`.
+  - **T5, límite declarado**: la limpieza del trabajo remoto sigue conservadora a
+    propósito —el callback de finalización local sigue respondiendo «no confirmado»,
+    así que el trabajo remoto **se conserva**; habilitar el borrado exige seguimiento
+    real de la finalización de esas descargas, no un gate que siempre diga sí. La
+    cancelación explícita del polling sí existe (el runner honra el `Canceller` y el
+    vencimiento de 6 h).
+  - **T8 y T9 (S5, contraseñas MRU y Papelera)**: sin tocar; son la unidad de
+    extracción, no un eje de paridad de la Fase 4, y quedan abiertas como unidad propia.
+  - **T10**: el probe ya devuelve el árbol con tamaños; falta la selección en la GUI y
+    el aviso de colisiones. Abierta.
+  - **T11 (blocklists y trackers)**: sin tocar; es función nueva con superficie de
+    seguridad propia (descarga periódica de listas) y queda como unidad propia.
+  - **T12 queda parcial**: el secuencial ahora prioriza la cabeza de **todos** los
+    archivos y tiene interruptor en Preferencias; faltan la acción «Reproducir mientras
+    descarga», la propiedad estricta de archivos y `segmenta torrent create`.
+  - **T14**: es el cierre/release; corresponde a la Fase 6 del programa (0.8.0).
