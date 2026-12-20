@@ -169,6 +169,10 @@ fn preferences_open_with_every_real_page_and_controls() {
             titles.iter().any(|title| title == "Reglas de sitios"),
             "the site rules page must be in the preferences dialog, got {titles:?}"
         );
+        assert!(
+            titles.iter().any(|title| title == "Video"),
+            "the video page must be in the preferences dialog, got {titles:?}"
+        );
 
         // The window exposes the VPN interface and the Debrid credentials.
         let mut groups = Vec::new();
@@ -180,6 +184,64 @@ fn preferences_open_with_every_real_page_and_controls() {
         assert!(
             groups.iter().any(|title| title == "Debrid"),
             "the Debrid group must be there, got {groups:?}"
+        );
+    });
+}
+
+#[test]
+fn the_video_page_reflects_the_settings_and_saves_each_control() {
+    run_gui("video_page", || {
+        let application = app();
+        let _ = application.register(gtk::gio::Cancellable::NONE);
+        let parent = window_prefs_parent(&application);
+
+        let settings = segmenta_gui::model::Settings {
+            video_cookies_source: "browser".to_string(),
+            video_cookies_browser: "firefox".to_string(),
+            video_subtitles_mode: "embed".to_string(),
+            video_subtitles_lang: "es.*".to_string(),
+            video_audio_lang: "es".to_string(),
+            ..Default::default()
+        };
+        let save_log = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let save_sink = {
+            let log = std::rc::Rc::clone(&save_log);
+            std::rc::Rc::new(move |patch: serde_json::Value| {
+                log.borrow_mut().push(patch);
+            })
+        };
+        let page = prefs::video_page(&parent, &settings, save_sink);
+        assert_eq!(page.cookies_source.selected(), 1);
+        assert_eq!(page.cookies_browser.selected(), 4);
+        assert!(page.cookies_browser.is_sensitive());
+        assert!(!page.cookies_file.is_sensitive());
+        assert_eq!(page.subtitles_mode.selected(), 2);
+        assert_eq!(page.subtitles_lang.text(), "es.*");
+        assert_eq!(page.audio_lang.text(), "es");
+
+        // Choosing the file source flips which cookie control is usable and
+        // persists the token, like every other preferences control.
+        page.cookies_source.set_selected(2);
+        assert!(page.cookies_file.is_sensitive());
+        assert!(!page.cookies_browser.is_sensitive());
+        page.subtitles_mode.set_selected(1);
+        page.audio_lang.set_text("es-419");
+        page.audio_lang.emit_by_name::<()>("apply", &[]);
+        let logs = save_log.borrow().clone();
+        assert!(
+            logs.iter()
+                .any(|patch| patch == &serde_json::json!({ "video_cookies_source": "file" })),
+            "source change must be saved, got {logs:?}"
+        );
+        assert!(
+            logs.iter()
+                .any(|patch| patch == &serde_json::json!({ "video_subtitles_mode": "download" })),
+            "subtitle mode change must be saved, got {logs:?}"
+        );
+        assert!(
+            logs.iter()
+                .any(|patch| patch == &serde_json::json!({ "video_audio_lang": "es-419" })),
+            "audio language apply must be saved, got {logs:?}"
         );
     });
 }
