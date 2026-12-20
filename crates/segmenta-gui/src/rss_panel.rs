@@ -25,6 +25,10 @@ pub struct RssRow {
     pub destination: String,
     /// Last poll, when it happened.
     pub last_checked: Option<i64>,
+    /// Stable code of the last failed poll, persisted by the daemon (Fase 3).
+    pub last_error: Option<String>,
+    /// When that failure happened, in seconds since the epoch.
+    pub last_error_at: Option<i64>,
 }
 
 pub(crate) struct RssPanel {
@@ -126,6 +130,19 @@ impl RssPanel {
             detail.add_css_class("dim-label");
             boxed.append(&title);
             boxed.append(&detail);
+            // The daemon persists the last error per feed (Fase 3): it stays on
+            // the feed itself instead of vanishing with the check answer.
+            if let Some(code) = &row.last_error {
+                let when = row
+                    .last_error_at
+                    .map(|stamp| format!(" ({stamp})"))
+                    .unwrap_or_default();
+                let error = gtk::Label::new(Some(&format!("Último error: {code}{when}")));
+                error.set_xalign(0.0);
+                error.set_wrap(true);
+                error.add_css_class("error");
+                boxed.append(&error);
+            }
             item.set_child(Some(&boxed));
             self.list.append(&item);
         }
@@ -158,6 +175,8 @@ pub(crate) fn rows_from(value: &Value) -> Vec<RssRow> {
                     url: row["url"].as_str().unwrap_or_default().to_string(),
                     destination: row["destination"].as_str().unwrap_or_default().to_string(),
                     last_checked: row["last_checked_at"].as_i64(),
+                    last_error: row["last_error"].as_str().map(str::to_string),
+                    last_error_at: row["last_error_at"].as_i64(),
                 })
                 .collect()
         })

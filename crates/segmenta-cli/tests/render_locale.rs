@@ -28,6 +28,7 @@ fn view() -> DownloadView {
         retry_count: 0,
         supports_ranges: true,
         queue_name: "main".to_string(),
+        package_id: None,
         created_at: None,
         completed_at: None,
         error_code: None,

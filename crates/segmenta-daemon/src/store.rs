@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Current schema version, stored in `PRAGMA user_version`.
-pub const SCHEMA_VERSION: i64 = 11;
+pub const SCHEMA_VERSION: i64 = 12;
 
 const SCHEMA_SQL: &str = include_str!("schema.sql");
 
@@ -1005,7 +1005,7 @@ impl Settings {
             && segmenta_core::debrid::Provider::parse(&self.debrid_provider).is_none()
         {
             return Err(StoreError::Invalid(
-                "debrid_provider must be none, realdebrid, alldebrid or torbox".to_string(),
+                "debrid_provider must be none, realdebrid, alldebrid, torbox, premiumize or megadebrid".to_string(),
             ));
         }
         if !Path::new(&self.download_dir).is_absolute() {
@@ -1333,6 +1333,15 @@ impl Store {
                     PRIMARY KEY (feed_id, guid)
                 );",
             )?;
+        }
+        if current < 12 {
+            // The last RSS error per feed is additive: two nullable columns, and every
+            // existing feed simply has no error recorded yet (Fase 3).
+            for (column, kind) in [("last_error", "TEXT"), ("last_error_at", "INTEGER")] {
+                if !has_column(&tx, "rss_feeds", column)? {
+                    tx.execute_batch(&format!("ALTER TABLE rss_feeds ADD COLUMN {column} {kind}"))?;
+                }
+            }
         }
         if current < 11 {
             // Debrid accounts are additive. The per-provider alias keeps working when the
@@ -2523,6 +2532,10 @@ pub struct RssFeed {
     pub check_interval_mins: u32,
     /// Last poll, in seconds since the epoch.
     pub last_checked_at: Option<i64>,
+    /// Stable code of the last failed poll (`ERR_RSS_*`), if it failed.
+    pub last_error: Option<String>,
+    /// When that failure happened, in seconds since the epoch.
+    pub last_error_at: Option<i64>,
 }
 
 /// One package of downloads, as `package.list` reports it.
@@ -2581,7 +2594,8 @@ impl Store {
     pub fn rss_feeds(&self) -> Result<Vec<RssFeed>> {
         let conn = self.lock();
         let mut statement = conn.prepare(
-            "SELECT id, url, name, filter_regex, destination, check_interval_mins, last_checked_at
+            "SELECT id, url, name, filter_regex, destination, check_interval_mins, last_checked_at,
+                    last_error, last_error_at
              FROM rss_feeds ORDER BY rowid ASC",
         )?;
         let rows = statement.query_map([], |row| {
@@ -2593,6 +2607,8 @@ impl Store {
                 destination: row.get(4)?,
                 check_interval_mins: row.get(5)?,
                 last_checked_at: row.get(6)?,
+                last_error: row.get(7)?,
+                last_error_at: row.get(8)?,
             })
         })?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
@@ -2632,6 +2648,33 @@ impl Store {
             params![id, timestamp],
         )?;
         Ok(())
+    }
+
+    /// Record (or clear, with `None`) the last poll error of one feed, so the failure
+    /// survives restarts and the GUI can show it on the feed itself instead of only in
+    /// the aggregate answer of one manual check (Fase 3).
+    pub fn set_rss_feed_error(&self, id: &str, error: Option<&str>, timestamp: i64) -> Result<()> {
+        self.lock().execute(
+            "UPDATE rss_feeds SET last_error = ?2, last_error_at = ?3 WHERE id = ?1",
+            params![id, error, error.map(|_| timestamp)],
+        )?;
+        Ok(())
+    }
+
+    /// Package one task belongs to, if any: the `downloads.package_id` column that
+    /// `assign_package` writes, read back without widening `DownloadRecord`.
+    pub fn package_id_of(&self, task_id: &str) -> Result<Option<String>> {
+        let conn = self.lock();
+        let found = conn.query_row(
+            "SELECT package_id FROM downloads WHERE id = ?1",
+            params![task_id],
+            |row| row.get::<_, Option<String>>(0),
+        );
+        match found {
+            Ok(id) => Ok(id),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(err) => Err(err.into()),
+        }
     }
 
     /// Create one package with a caller-chosen id.

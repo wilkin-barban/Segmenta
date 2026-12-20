@@ -375,6 +375,9 @@ pub struct DownloadView {
     pub supports_ranges: bool,
     /// Queue name.
     pub queue_name: String,
+    /// Package the task belongs to, when it is in one (Fase 3: the GUI filters by it).
+    #[serde(default)]
+    pub package_id: Option<String>,
     /// Creation timestamp.
     pub created_at: Option<String>,
     /// Completion timestamp.

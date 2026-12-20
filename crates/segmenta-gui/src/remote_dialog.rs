@@ -13,6 +13,17 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
+/// One paired device, as `remote.devices` reports it (Fase 3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RemoteDevice {
+    /// Device id (the `task_id` `remote.device.revoke` takes).
+    pub(crate) id: String,
+    /// Name the device paired with.
+    pub(crate) name: String,
+    /// Last time the device used its token, when the daemon has one.
+    pub(crate) last_seen_at: Option<String>,
+}
+
 /// Widgets and last answers of the pairing dialog.
 pub(crate) struct RemoteDialog {
     pub(crate) window: adw::Window,
@@ -23,12 +34,18 @@ pub(crate) struct RemoteDialog {
     pub(crate) picture: gtk::Picture,
     pub(crate) pair: gtk::Button,
     pub(crate) revoke: gtk::Button,
+    /// Mint a per-device pairing code (Fase 3).
+    pub(crate) pair_code: gtk::Button,
     /// Last pairing URL, shown once.
     pub(crate) pairing: Rc<RefCell<Option<String>>>,
     /// Last token, shown once.
     pub(crate) token: Rc<RefCell<Option<String>>>,
     /// Modules of the last QR matrix; zero when none was drawn.
     pub(crate) qr_modules: Rc<std::cell::Cell<u32>>,
+    /// Paired devices list (Fase 3): one row per device, each with its revoke.
+    pub(crate) devices_list: gtk::ListBox,
+    /// Last `remote.devices` answer, in daemon order.
+    pub(crate) devices: Rc<RefCell<Vec<RemoteDevice>>>,
 }
 
 impl RemoteDialog {
@@ -67,7 +84,7 @@ impl RemoteDialog {
         body.append(&token_row);
 
         let warning = gtk::Label::new(Some(
-            "Este token se muestra una sola vez. Guardalo ahora: no se puede volver a leer.",
+            "Este token se muestra una sola vez. Guárdalo ahora: no se puede volver a leer.",
         ));
         warning.set_xalign(0.0);
         warning.set_wrap(true);
@@ -79,9 +96,24 @@ impl RemoteDialog {
         let pair = gtk::Button::with_label("Emparejar");
         let revoke = gtk::Button::with_label("Revocar");
         revoke.add_css_class("destructive-action");
+        let pair_code = gtk::Button::with_label("Generar código");
         actions.append(&pair);
         actions.append(&revoke);
+        actions.append(&pair_code);
         body.append(&actions);
+
+        // Paired devices (Fase 3): the daemon pairs per device since the remote
+        // rework, so the dialog lists them and revokes them one by one instead of
+        // only offering the all-or-nothing legacy revoke above.
+        let devices_title = gtk::Label::new(Some("Dispositivos emparejados"));
+        devices_title.set_xalign(0.0);
+        devices_title.add_css_class("dim-label");
+        devices_title.add_css_class("caption-heading");
+        body.append(&devices_title);
+        let devices_list = gtk::ListBox::new();
+        devices_list.set_selection_mode(gtk::SelectionMode::None);
+        devices_list.add_css_class("boxed-list");
+        body.append(&devices_list);
 
         let close = gtk::Button::with_label("Cerrar");
         body.append(&close);
@@ -97,9 +129,12 @@ impl RemoteDialog {
             picture,
             pair,
             revoke,
+            pair_code,
             pairing: Rc::new(RefCell::new(None)),
             token: Rc::new(RefCell::new(None)),
             qr_modules: Rc::new(std::cell::Cell::new(0)),
+            devices_list,
+            devices: Rc::new(RefCell::new(Vec::new())),
         };
         let handle = window.clone();
         close.connect_clicked(move |_| handle.close());
@@ -153,6 +188,98 @@ pub(crate) fn refresh(dialog: &RemoteDialog, client: &Arc<dyn Client>) {
     gtk::glib::timeout_add_local(std::time::Duration::from_millis(120), move || {
         if let Some((_, Ok(value))) = bus.take().into_iter().next() {
             apply_status(&status, &revoke, &value);
+            return gtk::glib::ControlFlow::Break;
+        }
+        gtk::glib::ControlFlow::Continue
+    });
+}
+
+/// Parse one `remote.devices` answer into devices.
+pub(crate) fn devices_from(value: &Value) -> Vec<RemoteDevice> {
+    value
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .map(|row| RemoteDevice {
+                    id: row["id"].as_str().unwrap_or_default().to_string(),
+                    name: row["name"].as_str().unwrap_or_default().to_string(),
+                    last_seen_at: row["last_seen_at"].as_str().map(str::to_string),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Ask the daemon for the paired devices and repaint the list (Fase 3).
+pub(crate) fn refresh_devices(dialog: &Rc<RemoteDialog>, client: &Arc<dyn Client>) {
+    let bus = RequestBus::new();
+    bus.spawn(client, "remote.devices", json!({}));
+    let dialog = Rc::clone(dialog);
+    let client = Arc::clone(client);
+    gtk::glib::timeout_add_local(std::time::Duration::from_millis(120), move || {
+        if let Some((_, Ok(value))) = bus.take().into_iter().next() {
+            fill_devices(&dialog, &client, devices_from(&value));
+            return gtk::glib::ControlFlow::Break;
+        }
+        gtk::glib::ControlFlow::Continue
+    });
+}
+
+fn fill_devices(dialog: &Rc<RemoteDialog>, client: &Arc<dyn Client>, devices: Vec<RemoteDevice>) {
+    while let Some(child) = dialog.devices_list.row_at_index(0) {
+        dialog.devices_list.remove(&child);
+    }
+    if devices.is_empty() {
+        let row = gtk::ListBoxRow::new();
+        let label = gtk::Label::new(Some("Sin dispositivos emparejados"));
+        label.set_xalign(0.0);
+        label.add_css_class("dim-label");
+        row.set_child(Some(&label));
+        row.set_activatable(false);
+        dialog.devices_list.append(&row);
+    }
+    for (index, device) in devices.iter().enumerate() {
+        let row = gtk::ListBoxRow::new();
+        let line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let name = gtk::Label::new(Some(&device.name));
+        name.set_xalign(0.0);
+        name.set_hexpand(true);
+        let seen = gtk::Label::new(Some(
+            device.last_seen_at.as_deref().unwrap_or("sin actividad"),
+        ));
+        seen.add_css_class("dim-label");
+        let revoke = gtk::Button::with_label("Revocar");
+        revoke.add_css_class("flat");
+        let dialog_handle = Rc::clone(dialog);
+        let client_handle = Arc::clone(client);
+        revoke.connect_clicked(move |_| {
+            revoke_device(&dialog_handle, &client_handle, index);
+        });
+        line.append(&name);
+        line.append(&seen);
+        line.append(&revoke);
+        row.set_child(Some(&line));
+        dialog.devices_list.append(&row);
+    }
+    *dialog.devices.borrow_mut() = devices;
+}
+
+/// Revoke the device at `index` in the last list and repaint (Fase 3).
+pub(crate) fn revoke_device(dialog: &Rc<RemoteDialog>, client: &Arc<dyn Client>, index: usize) {
+    let Some(device) = dialog.devices.borrow().get(index).cloned() else {
+        return;
+    };
+    let bus = RequestBus::new();
+    bus.spawn(
+        client,
+        "remote.device.revoke",
+        json!({ "task_id": device.id }),
+    );
+    let dialog = Rc::clone(dialog);
+    let client = Arc::clone(client);
+    gtk::glib::timeout_add_local(std::time::Duration::from_millis(120), move || {
+        if let Some((_, _)) = bus.take().into_iter().next() {
+            refresh_devices(&dialog, &client);
             return gtk::glib::ControlFlow::Break;
         }
         gtk::glib::ControlFlow::Continue

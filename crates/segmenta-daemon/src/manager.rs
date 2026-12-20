@@ -606,6 +606,7 @@ impl Manager {
             retry_count: record.retry_count,
             supports_ranges: record.supports_ranges,
             queue_name: record.queue_name.clone(),
+            package_id: self.store.package_id_of(&record.id).ok().flatten(),
             created_at: record.created_at.clone(),
             completed_at: record.completed_at.clone(),
             error_code: record.error_code,
@@ -1537,6 +1538,8 @@ impl Manager {
                 destination,
                 check_interval_mins: interval,
                 last_checked_at: None,
+                last_error: None,
+                last_error_at: None,
             })
             .map_err(store_error)?;
         Ok(json!({ "feed_id": feed_id }))
@@ -1608,15 +1611,22 @@ impl Manager {
                 continue;
             }
             checked += 1;
+            let now = chrono_like_now();
             match self.rss_import(&feed).await {
-                Ok(count) => added += count,
+                Ok(count) => {
+                    added += count;
+                    if feed.last_error.is_some() {
+                        let _ = self.store.set_rss_feed_error(&feed.id, None, now);
+                    }
+                }
                 Err(code) => {
                     tracing::info!(feed = %feed.id, code, "rss check failed");
                     failed += 1;
                     last_error = Some(code);
+                    let _ = self.store.set_rss_feed_error(&feed.id, Some(code), now);
                 }
             }
-            let _ = self.store.set_rss_last_checked(&feed.id, chrono_like_now());
+            let _ = self.store.set_rss_last_checked(&feed.id, now);
         }
         Ok(json!({
             "checked": checked,
@@ -5136,6 +5146,8 @@ impl RpcHandler for Manager {
                                 "destination": feed.destination,
                                 "interval_minutes": feed.check_interval_mins,
                                 "last_checked_at": feed.last_checked_at,
+                                "last_error": feed.last_error,
+                                "last_error_at": feed.last_error_at,
                             })
                         })
                         .collect();

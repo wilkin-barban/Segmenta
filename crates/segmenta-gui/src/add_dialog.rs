@@ -41,6 +41,7 @@ impl Default for AddDefaults {
 pub struct Form {
     pub dialog: adw::Dialog,
     pub url: adw::EntryRow,
+    pub kind: adw::ComboRow,
     pub filename: adw::EntryRow,
     pub destination: adw::ActionRow,
     pub connections: adw::SpinRow,
@@ -78,6 +79,21 @@ pub fn build_form(defaults: &AddDefaults) -> Form {
     let url = adw::EntryRow::builder()
         .title(tr(locale(), Msg::UrlLabel))
         .show_apply_button(false)
+        .build();
+
+    // What is being added (Fase 3): the dialog is the front door for every kind
+    // the daemon knows, not only direct files.
+    let kind = adw::ComboRow::builder()
+        .title(tr(locale(), Msg::AddKind))
+        .subtitle(tr(locale(), Msg::AddKindHint))
+        .model(&gtk::StringList::new(&[
+            tr(locale(), Msg::AddKindAuto),
+            tr(locale(), Msg::AddKindFile),
+            tr(locale(), Msg::AddKindMedia),
+            tr(locale(), Msg::AddKindTorrent),
+            tr(locale(), Msg::AddKindGallery),
+        ]))
+        .selected(0)
         .build();
     let filename = adw::EntryRow::builder()
         .title(tr(locale(), Msg::Filename))
@@ -240,6 +256,7 @@ pub fn build_form(defaults: &AddDefaults) -> Form {
     error.set_visible(false);
 
     group.add(&url);
+    group.add(&kind);
     group.add(&filename);
     group.add(&destination);
     group.add(&connections);
@@ -268,6 +285,7 @@ pub fn build_form(defaults: &AddDefaults) -> Form {
     Form {
         dialog,
         url,
+        kind,
         filename,
         destination,
         connections,
@@ -410,32 +428,93 @@ pub fn build_add_params(form: &Form) -> Value {
 
     if form.schedule.is_active() {
         let dt = resolve_scheduled_moment(form);
-        let scheduled_str = if let Ok(utc) = dt.to_utc() {
-            if let Ok(iso) = utc.format("%Y-%m-%dT%H:%M:%SZ") {
-                iso.to_string()
-            } else {
-                format!(
-                    "{:04}-{:02}-{:02}T{:02}:{:02}:00Z",
-                    dt.year(),
-                    dt.month(),
-                    dt.day_of_month(),
-                    dt.hour(),
-                    dt.minute()
-                )
-            }
-        } else {
-            format!(
-                "{:04}-{:02}-{:02}T{:02}:{:02}:00Z",
-                dt.year(),
-                dt.month(),
-                dt.day_of_month(),
-                dt.hour(),
-                dt.minute()
-            )
-        };
-        params["scheduled_at"] = Value::String(scheduled_str);
+        params["scheduled_at"] = Value::String(format_scheduled_at(&dt));
     }
     params
+}
+
+/// One scheduled moment as the UTC string the daemon stores.
+fn format_scheduled_at(dt: &gtk::glib::DateTime) -> String {
+    if let Ok(utc) = dt.to_utc() {
+        if let Ok(iso) = utc.format("%Y-%m-%dT%H:%M:%SZ") {
+            return iso.to_string();
+        }
+    }
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:00Z",
+        dt.year(),
+        dt.month(),
+        dt.day_of_month(),
+        dt.hour(),
+        dt.minute()
+    )
+}
+
+/// What the dialog will ask the daemon for (Fase 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddKind {
+    /// A direct file: `download.add`.
+    File,
+    /// A video or audio page: `media.add`.
+    Media,
+    /// A torrent file or magnet link: `torrent.add`.
+    Torrent,
+    /// An image gallery page: `gallery.add`.
+    Gallery,
+}
+
+/// The kind a URL forces on its own: a magnet link or a `.torrent` is a torrent
+/// whatever the selector says, because the daemon would treat it as one anyway.
+fn forced_kind(url: &str) -> Option<AddKind> {
+    let lower = url.trim().to_ascii_lowercase();
+    if lower.starts_with("magnet:") || lower.ends_with(".torrent") || lower.contains(".torrent?") {
+        Some(AddKind::Torrent)
+    } else {
+        None
+    }
+}
+
+/// Effective kind for selector position `selected` (0 is "automatic") and `url`.
+pub fn effective_kind(selected: u32, url: &str) -> AddKind {
+    if let Some(kind) = forced_kind(url) {
+        return kind;
+    }
+    match selected {
+        2 => AddKind::Media,
+        3 => AddKind::Torrent,
+        4 => AddKind::Gallery,
+        _ => AddKind::File,
+    }
+}
+
+/// The daemon call for the form: method and parameters (Fase 3).
+///
+/// The file path is exactly the historical `download.add`, schedule included;
+/// media keeps the schedule, a torrent takes the destination folder, and a
+/// gallery only needs the URL because the daemon files it under the downloads
+/// folder from the settings.
+pub fn build_submit(form: &Form) -> (String, Value) {
+    let url = form.url.text().trim().to_string();
+    match effective_kind(form.kind.selected(), &url) {
+        AddKind::File => ("download.add".to_string(), build_add_params(form)),
+        AddKind::Media => {
+            let mut params = json!({ "url": url, "mode": "video" });
+            if form.schedule.is_active() {
+                let dt = resolve_scheduled_moment(form);
+                params["scheduled_at"] = Value::String(format_scheduled_at(&dt));
+            }
+            ("media.add".to_string(), params)
+        }
+        AddKind::Torrent => {
+            let mut params = json!({ "url": url });
+            let destination = form.destination.subtitle().unwrap_or_default();
+            if !destination.trim().is_empty() {
+                params["destination_dir"] = Value::String(destination.to_string());
+            }
+            ("torrent.add".to_string(), params)
+        }
+        AddKind::Gallery => ("gallery.add".to_string(), json!({ "url": url })),
+    }
 }
 
 /// Opens the dialog over `parent`.
@@ -447,6 +526,30 @@ pub fn present(
 ) -> adw::Dialog {
     let form = Rc::new(build_form(&defaults));
     let directory = Rc::new(RefCell::new(defaults.destination_dir.clone()));
+
+    // Only the rows the effective kind uses stay visible (Fase 3): a gallery is
+    // just a URL, and a torrent has no filename or connections to choose.
+    let sync_kind = {
+        let form = Rc::clone(&form);
+        Rc::new(move || {
+            let (filename, destination, connections, schedule) =
+                match effective_kind(form.kind.selected(), &form.url.text()) {
+                    AddKind::File => (true, true, true, true),
+                    AddKind::Media => (false, false, false, true),
+                    AddKind::Torrent => (false, true, false, false),
+                    AddKind::Gallery => (false, false, false, false),
+                };
+            form.filename.set_visible(filename);
+            form.destination.set_visible(destination);
+            form.connections.set_visible(connections);
+            form.schedule.set_visible(schedule);
+        })
+    };
+    let sync = Rc::clone(&sync_kind);
+    form.kind.connect_selected_notify(move |_| sync());
+    let sync = Rc::clone(&sync_kind);
+    form.url.connect_changed(move |_| sync());
+    sync_kind();
 
     // Clipboard prefill: only when `clip_monitor_enabled` is on and the text already
     // looks like a download URL.
@@ -606,32 +709,43 @@ fn resolve_through_debrid(client: &Arc<dyn Client>, params: &Value) -> Option<St
 
 fn submit(form: &Rc<Form>, client: Arc<dyn Client>, on_added: Rc<dyn Fn(String)>) {
     let url = form.url.text().trim().to_string();
-    if !looks_like_http_url(&url) {
+    let kind = effective_kind(form.kind.selected(), &url);
+    // A torrent may arrive as a magnet link; every other kind is an http(s) page.
+    let valid = match kind {
+        AddKind::Torrent => url.starts_with("magnet:") || looks_like_http_url(&url),
+        _ => looks_like_http_url(&url),
+    };
+    if !valid {
         show_error(form, tr(locale(), Msg::InvalidUrl));
         return;
     }
 
-    let params = build_add_params(form);
+    let (method, params) = build_submit(form);
     let filename = params["filename"]
         .as_str()
-        .unwrap_or("descarga")
-        .to_string();
+        .map(str::to_string)
+        .or_else(|| filename_from_url(&url))
+        .unwrap_or_else(|| "descarga".to_string());
 
     form.error.set_visible(false);
     form.add_button.set_sensitive(false);
 
     let bus = RequestBus::new();
-    let chain_params = params;
-    // Debrid seam: when a provider is configured the link is unrestrained first and the
-    // add carries the direct URL. Every failure falls back to the original link, so the
-    // dialog keeps working exactly as before without a provider.
-    bus.spawn_chained(&client, move |client| {
-        let mut params = chain_params;
-        if let Some(link) = resolve_through_debrid(client, &params) {
-            params["url"] = json!(link);
-        }
-        ("download.add".to_string(), params)
-    });
+    if method == "download.add" {
+        let chain_params = params;
+        // Debrid seam: when a provider is configured the link is unrestrained first and the
+        // add carries the direct URL. Every failure falls back to the original link, so the
+        // dialog keeps working exactly as before without a provider.
+        bus.spawn_chained(&client, move |client| {
+            let mut params = chain_params;
+            if let Some(link) = resolve_through_debrid(client, &params) {
+                params["url"] = json!(link);
+            }
+            ("download.add".to_string(), params)
+        });
+    } else {
+        bus.spawn(&client, &method, params);
+    }
 
     let form = Rc::downgrade(form);
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
@@ -677,7 +791,35 @@ fn report_error(form: &Form, error: &ClientError) {
 
 #[cfg(test)]
 mod tests {
-    use super::should_prefill_from_clipboard;
+    use super::{effective_kind, should_prefill_from_clipboard, AddKind};
+
+    #[test]
+    fn a_magnet_or_torrent_url_is_always_a_torrent() {
+        // Even with the selector on "file", the daemon would treat these as
+        // torrents; the dialog says so instead of sending a download.add.
+        assert_eq!(
+            effective_kind(1, "magnet:?xt=urn:btih:abc"),
+            AddKind::Torrent
+        );
+        assert_eq!(
+            effective_kind(0, "https://example.com/file.torrent"),
+            AddKind::Torrent
+        );
+        assert_eq!(
+            effective_kind(2, "https://example.com/file.torrent?token=1"),
+            AddKind::Torrent
+        );
+    }
+
+    #[test]
+    fn the_selector_routes_the_rest() {
+        let page = "https://example.com/watch?v=1";
+        assert_eq!(effective_kind(0, page), AddKind::File);
+        assert_eq!(effective_kind(1, page), AddKind::File);
+        assert_eq!(effective_kind(2, page), AddKind::Media);
+        assert_eq!(effective_kind(3, page), AddKind::Torrent);
+        assert_eq!(effective_kind(4, page), AddKind::Gallery);
+    }
 
     const URL: &str = "https://example.com/file.iso";
 

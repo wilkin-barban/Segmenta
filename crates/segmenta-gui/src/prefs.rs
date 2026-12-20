@@ -143,12 +143,11 @@ pub fn present(
         .title(tr(locale(), Msg::PrefsDebrid))
         .description(tr(locale(), Msg::DebridHint))
         .build();
-    let providers = gtk::StringList::new(&["none", "realdebrid", "alldebrid"]);
-    let current = match settings.debrid_provider.as_str() {
-        "realdebrid" => 1,
-        "alldebrid" => 2,
-        _ => 0,
-    };
+    let providers = gtk::StringList::new(&DEBRID_PROVIDERS);
+    let current = DEBRID_PROVIDERS
+        .iter()
+        .position(|name| *name == settings.debrid_provider.as_str())
+        .unwrap_or(0) as u32;
     let debrid_provider = adw::ComboRow::builder()
         .title(tr(locale(), Msg::DebridProvider))
         .model(&providers)
@@ -159,6 +158,13 @@ pub fn present(
         .title(tr(locale(), Msg::DebridToken))
         .build();
     debrid.add(&debrid_token);
+    // Removing the stored token is the other half of the token row (Fase 3):
+    // `debrid.token.clear` existed in the daemon with no control anywhere.
+    let debrid_clear = adw::ActionRow::builder()
+        .title(tr(locale(), Msg::DebridClearToken))
+        .activatable(true)
+        .build();
+    debrid.add(&debrid_clear);
     network.add(&debrid);
 
     // -------------------------------------------------------------- Browsers
@@ -507,12 +513,7 @@ pub fn present(
         // Debrid provider is a plain setting; the token is a secret and goes elsewhere.
         let save_provider = Rc::clone(&save);
         debrid_provider.connect_selected_notify(move |row| {
-            let name = match row.selected() {
-                1 => "realdebrid",
-                2 => "alldebrid",
-                _ => "none",
-            };
-            save_provider(json!({ "debrid_provider": name }));
+            save_provider(json!({ "debrid_provider": debrid_provider_at(row.selected()) }));
         });
     }
     {
@@ -526,11 +527,7 @@ pub fn present(
             if value.is_empty() {
                 return;
             }
-            let provider = match provider_row.selected() {
-                1 => "realdebrid",
-                2 => "alldebrid",
-                _ => "none",
-            };
+            let provider = debrid_provider_at(provider_row.selected());
             if provider == "none" {
                 return;
             }
@@ -539,6 +536,19 @@ pub fn present(
                 json!({ "provider": provider, "token": value }),
             );
             token_row.set_text("");
+        });
+    }
+
+    {
+        // Clearing the token goes to the keyring, like setting it does.
+        let clear_client = Arc::clone(&client);
+        let provider_row = debrid_provider.clone();
+        debrid_clear.connect_activated(move |_| {
+            let provider = debrid_provider_at(provider_row.selected());
+            if provider == "none" {
+                return;
+            }
+            let _ = clear_client.request("debrid.token.clear", json!({ "provider": provider }));
         });
     }
 
@@ -1474,6 +1484,26 @@ pub struct VideoPage {
 }
 
 /// Cookie sources in combo order; the index is the persisted token.
+/// Every Debrid provider the daemon accepts, in combo order (Fase 3): the core
+/// grew torbox, premiumize and megadebrid after the combo was written, and the
+/// preferences only offered the first two.
+const DEBRID_PROVIDERS: [&str; 6] = [
+    "none",
+    "realdebrid",
+    "alldebrid",
+    "torbox",
+    "premiumize",
+    "megadebrid",
+];
+
+/// Provider name for one combo position.
+fn debrid_provider_at(index: u32) -> &'static str {
+    DEBRID_PROVIDERS
+        .get(index as usize)
+        .copied()
+        .unwrap_or("none")
+}
+
 const VIDEO_COOKIE_SOURCES: [&str; 3] = ["none", "browser", "file"];
 /// Browsers yt-dlp can read cookies from, in combo order.
 const VIDEO_COOKIE_BROWSERS: [&str; 9] = [
@@ -2362,7 +2392,28 @@ pub fn load_site_rules(list: &gtk::ListBox, client: Arc<dyn Client>, call: RpcCa
 
 #[cfg(test)]
 mod tests {
-    use super::parse_tokens;
+    use super::{debrid_provider_at, parse_tokens, DEBRID_PROVIDERS};
+
+    #[test]
+    fn the_debrid_combo_offers_every_provider_the_daemon_accepts() {
+        // The core grew torbox, premiumize and megadebrid after the combo was
+        // written with two providers (Fase 3): the list is the daemon's five.
+        assert_eq!(
+            DEBRID_PROVIDERS,
+            [
+                "none",
+                "realdebrid",
+                "alldebrid",
+                "torbox",
+                "premiumize",
+                "megadebrid"
+            ]
+        );
+        assert_eq!(debrid_provider_at(0), "none");
+        assert_eq!(debrid_provider_at(3), "torbox");
+        assert_eq!(debrid_provider_at(5), "megadebrid");
+        assert_eq!(debrid_provider_at(99), "none");
+    }
 
     #[test]
     fn tokens_split_on_commas_spaces_and_newlines() {

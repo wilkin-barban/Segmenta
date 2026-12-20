@@ -464,7 +464,7 @@ fn migration_from_v2_to_v3_preserves_data_and_creates_torrent_tables() {
     }
     let store = Store::open(&path).unwrap();
     assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 11);
+    assert_eq!(SCHEMA_VERSION, 12);
 
     let rows = store.list(None, 10, 0).unwrap();
     assert_eq!(rows.len(), 1);
@@ -945,7 +945,7 @@ fn a_legacy_site_login_is_listed_but_never_used_for_injection() {
 
 #[test]
 fn migration_from_v5_to_v6_adds_scheduled_at_column_and_preserves_rows() {
-    assert_eq!(SCHEMA_VERSION, 11);
+    assert_eq!(SCHEMA_VERSION, 12);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("segmenta-v5.db");
     {
@@ -1086,6 +1086,8 @@ fn rss_feeds_survive_a_restart_and_deduplicate_by_guid() {
         .insert_download(&record("kept", DownloadStatus::Pending))
         .unwrap();
     let feed = RssFeed {
+        last_error: None,
+        last_error_at: None,
         id: "feed-1".to_string(),
         url: "https://example.test/feed.xml".to_string(),
         name: "Example".to_string(),
@@ -1102,6 +1104,9 @@ fn rss_feeds_survive_a_restart_and_deduplicate_by_guid() {
     assert!(store.rss_seen("feed-1", "guid-a").unwrap());
     assert!(!store.rss_seen("feed-1", "guid-b").unwrap());
     store.set_rss_last_checked("feed-1", 1_700_000_000).unwrap();
+    store
+        .set_rss_feed_error("feed-1", Some("ERR_RSS_UNREACHABLE"), 1_700_000_100)
+        .unwrap();
 
     // A new handle sees the same feed, the same stamp and the same dedup state.
     drop(store);
@@ -1111,6 +1116,15 @@ fn rss_feeds_survive_a_restart_and_deduplicate_by_guid() {
     assert_eq!(feeds[0].name, "Example");
     assert_eq!(feeds[0].check_interval_mins, 30);
     assert_eq!(feeds[0].last_checked_at, Some(1_700_000_000));
+    // The last poll error is persisted per feed (Fase 3), not just reported once.
+    assert_eq!(feeds[0].last_error.as_deref(), Some("ERR_RSS_UNREACHABLE"));
+    assert_eq!(feeds[0].last_error_at, Some(1_700_000_100));
+    reopened
+        .set_rss_feed_error("feed-1", None, 1_700_000_200)
+        .unwrap();
+    let feeds = reopened.rss_feeds().unwrap();
+    assert_eq!(feeds[0].last_error, None);
+    assert_eq!(feeds[0].last_error_at, None);
     assert!(reopened.rss_seen("feed-1", "guid-a").unwrap());
     // The pre-existing download is still there.
     assert!(reopened.get("kept").unwrap().is_some());

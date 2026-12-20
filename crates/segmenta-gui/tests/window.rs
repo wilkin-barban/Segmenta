@@ -1973,3 +1973,77 @@ fn the_rss_panel_lists_adds_and_reports_a_failed_check() {
         ));
     });
 }
+
+#[test]
+fn add_dialog_routes_each_kind_to_its_daemon_method() {
+    run_gui("add_dialog_kinds", || {
+        let defaults = segmenta_gui::add_dialog::AddDefaults {
+            destination_dir: "/home/user/Downloads".to_string(),
+            connections: 8,
+            clip_monitor_enabled: false,
+        };
+        let form = segmenta_gui::add_dialog::build_form(&defaults);
+        form.url.set_text("https://example.com/file.iso");
+
+        // Automatic and File keep the historical download.add (Fase 3).
+        let (method, params) = segmenta_gui::add_dialog::build_submit(&form);
+        assert_eq!(method, "download.add");
+        assert_eq!(params["url"], "https://example.com/file.iso");
+        form.kind.set_selected(1);
+        let (method, _) = segmenta_gui::add_dialog::build_submit(&form);
+        assert_eq!(method, "download.add");
+
+        // A video page goes to media.add as a video.
+        form.kind.set_selected(2);
+        let (method, params) = segmenta_gui::add_dialog::build_submit(&form);
+        assert_eq!(method, "media.add");
+        assert_eq!(params["mode"], "video");
+
+        // A gallery page only needs its URL.
+        form.kind.set_selected(4);
+        let (method, params) = segmenta_gui::add_dialog::build_submit(&form);
+        assert_eq!(method, "gallery.add");
+        assert_eq!(params["url"], "https://example.com/file.iso");
+
+        // The torrent kind, and a magnet forcing it over any other selection.
+        form.kind.set_selected(3);
+        let (method, _) = segmenta_gui::add_dialog::build_submit(&form);
+        assert_eq!(method, "torrent.add");
+        form.kind.set_selected(1);
+        form.url.set_text("magnet:?xt=urn:btih:abc");
+        let (method, _) = segmenta_gui::add_dialog::build_submit(&form);
+        assert_eq!(method, "torrent.add");
+    });
+}
+
+#[test]
+fn the_rss_panel_shows_the_persisted_error_of_a_feed() {
+    run_gui("rss_feed_error", || {
+        let app = app("io.github.wilkin.Segmenta.RssFeedError");
+        let fake = DemoClient::with_downloads(vec![download_row("task-1", "downloading", 1)]);
+        fake.set_rss_feeds(vec![json!({
+            "feed_id": "feed-1",
+            "name": "Releases",
+            "url": "https://example.test/feed.xml",
+            "filter": null,
+            "destination": "/home/user/Descargas",
+            "interval_minutes": 60,
+            "last_checked_at": 1_700_000_000,
+            "last_error": "ERR_RSS_UNREACHABLE",
+            "last_error_at": 1_700_000_100
+        })]);
+        let window = window_with(&app, &fake);
+
+        window.open_rss_dialog();
+        assert!(
+            pump_until(|| window.rss_rows().len() == 1, Duration::from_secs(3)),
+            "the feed never appeared: {:?}",
+            window.rss_rows()
+        );
+        // The daemon persists the last error per feed (Fase 3): the row carries it.
+        let row = window.rss_rows().remove(0);
+        assert_eq!(row.last_error.as_deref(), Some("ERR_RSS_UNREACHABLE"));
+        assert_eq!(row.last_error_at, Some(1_700_000_100));
+        window.close_rss_dialog();
+    });
+}
