@@ -79,7 +79,7 @@ pub fn tree_files(body: &str) -> Option<Vec<TreeFile>> {
             sha256,
         });
     }
-    files.sort_by(|a, b| b.size.cmp(&a.size));
+    files.sort_by_key(|a| std::cmp::Reverse(a.size));
     Some(files)
 }
 
@@ -140,7 +140,7 @@ impl Extractor for HuggingFace {
                 None => break,
             }
         }
-        files.sort_by(|a, b| b.size.cmp(&a.size));
+        files.sort_by_key(|a| std::cmp::Reverse(a.size));
         let Some(best) = files.into_iter().next() else {
             return Ok(SiteOutcome::Changed {
                 service: self.name(),

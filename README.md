@@ -101,18 +101,19 @@ sólo después de que el daemon demuestra que tiene los bytes.
 
 ## Instalación
 
-**Estado de v0.3.1:** estabiliza el límite global HTTP, la selección de socket, los errores de
-extensión y las capturas Xvfb; también corrige la prueba de locale de la CLI y el cálculo de
-saturación de disco. La gestión del límite y las hipótesis de pausa/reanudación de torrent y medios
-quedan diferidas a la Fase 1; el reintento de captura no tiene cobertura determinista de timeout.
+**Estado de v0.7.0:** suma los controles en la ventana para VPN (con píldora de estado),
+emparejamiento remoto con QR, suscripciones RSS y paquetes con acciones colectivas, más el foco
+del buscador al hacer clic en la lupa. La gestión del límite global y las hipótesis de
+pausa/reanudación de torrent y medios quedan diferidas; el reintento de captura no tiene cobertura
+determinista de timeout.
 
 ### Opción recomendada: Release `.deb`
 
 Descargá el paquete desde la
-[Release v0.3.1](https://github.com/wilkin-barban/Segmenta/releases/tag/v0.3.1), luego:
+[Release v0.7.0](https://github.com/wilkin-barban/Segmenta/releases/tag/v0.7.0), luego:
 
 ```bash
-sudo apt install ./segmenta_0.3.1-1_amd64.deb
+sudo apt install ./segmenta_0.7.0-1_amd64.deb
 systemctl --user daemon-reload
 systemctl --user enable --now segmenta.socket
 segmenta hello
@@ -134,8 +135,8 @@ sudo apt-get install build-essential pkg-config libgtk-4-dev libadwaita-1-dev \
 packaging/fetch-ytdlp.sh
 cargo build --release --workspace
 cargo deb -p segmenta-gui --no-build -o dist/
-packaging/check-package.sh dist/segmenta_0.3.1-1_amd64.deb 0.3.1
-sudo apt install ./dist/segmenta_0.3.1-1_amd64.deb
+packaging/check-package.sh dist/segmenta_0.7.0-1_amd64.deb 0.7.0
+sudo apt install ./dist/segmenta_0.7.0-1_amd64.deb
 systemctl --user daemon-reload
 systemctl --user enable --now segmenta.socket
 ```
@@ -296,7 +297,11 @@ en una sola vista; estos son los enlaces directos:
 
 | Versión | Publicación | Release | Notas |
 | --- | --- | --- | --- |
-| **0.3.1** (última) | 2026-11-23 | [Release](https://github.com/wilkin-barban/Segmenta/releases/tag/v0.3.1) | [Notas](packaging/release-notes-0.3.1.md) |
+| **0.7.0** (última) | 2026-11-25 | [Release](https://github.com/wilkin-barban/Segmenta/releases/tag/v0.7.0) | [Notas](packaging/release-notes-0.7.0.md) |
+| 0.6.0 | 2026-11-24 | [Release](https://github.com/wilkin-barban/Segmenta/releases/tag/v0.6.0) | [Notas](packaging/release-notes-0.6.0.md) |
+| 0.5.0 | 2026-11-24 | [Release](https://github.com/wilkin-barban/Segmenta/releases/tag/v0.5.0) | [Notas](packaging/release-notes-0.5.0.md) |
+| 0.4.0 | 2026-11-24 | [Release](https://github.com/wilkin-barban/Segmenta/releases/tag/v0.4.0) | [Notas](packaging/release-notes-0.4.0.md) |
+| 0.3.1 | 2026-11-23 | [Release](https://github.com/wilkin-barban/Segmenta/releases/tag/v0.3.1) | [Notas](packaging/release-notes-0.3.1.md) |
 | 0.3.0 | 2026-11-16 | [Release](https://github.com/wilkin-barban/Segmenta/releases/tag/v0.3.0) | [Notas](packaging/release-notes-0.3.0.md) |
 | 0.2.4 | 2026-11-15 | [Release](https://github.com/wilkin-barban/Segmenta/releases/tag/v0.2.4) | [Notas](packaging/release-notes-0.2.4.md) |
 | 0.2.3 | 2026-11-15 | [Release](https://github.com/wilkin-barban/Segmenta/releases/tag/v0.2.3) | [Notas](packaging/release-notes-0.2.3.md) |

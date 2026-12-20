@@ -637,9 +637,12 @@ async fn corrupted_archive_on_finish_is_not_extracted_moved_or_deleted() {
         zip.write_all(b"Important data here").unwrap();
         zip.finish().unwrap();
     }
-    // Flip a byte in the payload
-    assert!(zip_bytes.len() > 42);
-    zip_bytes[42] ^= 0xff;
+    // Flip a byte in the compressed payload itself: the 30-byte local header plus the
+    // 16-byte file name put the payload at offset 46. A byte flipped in the header or in
+    // the file name leaves the payload CRC intact, and tools that read the central
+    // directory, like 7z, rightly report such an archive as valid.
+    assert!(zip_bytes.len() > 48);
+    zip_bytes[48] ^= 0xff;
 
     let server = RangeServer::start(ServerConfig {
         body: zip_bytes,
