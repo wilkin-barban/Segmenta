@@ -115,11 +115,7 @@ pub fn parse_feed(xml: &str) -> Result<Vec<RssItem>, FeedError> {
                         if let Some(item) = current.as_mut() {
                             if let Some(url) = attr(&event, b"url") {
                                 let kind = attr(&event, b"type").unwrap_or_default();
-                                if is_torrent_link(&url) || kind.contains("bittorrent") {
-                                    item.link = url;
-                                } else if item.link.is_empty() {
-                                    item.link = url;
-                                }
+                                apply_enclosure(item, url, &kind);
                             }
                         }
                     }
@@ -146,11 +142,7 @@ pub fn parse_feed(xml: &str) -> Result<Vec<RssItem>, FeedError> {
                 if name == "enclosure" {
                     if let (Some(item), Some(url)) = (current.as_mut(), attr(&event, b"url")) {
                         let kind = attr(&event, b"type").unwrap_or_default();
-                        if is_torrent_link(&url) || kind.contains("bittorrent") {
-                            item.link = url;
-                        } else if item.link.is_empty() {
-                            item.link = url;
-                        }
+                        apply_enclosure(item, url, &kind);
                     }
                 }
                 if name == "link" {
@@ -248,6 +240,15 @@ fn attr(event: &quick_xml::events::BytesStart<'_>, key: &[u8]) -> Option<String>
         }
     }
     None
+}
+
+/// Apply one `<enclosure>` to the item being parsed: a torrent enclosure is
+/// the payload and wins over a page link; any other enclosure only fills a
+/// link the item does not have yet.
+fn apply_enclosure(item: &mut RssItem, url: String, kind: &str) {
+    if is_torrent_link(&url) || kind.contains("bittorrent") || item.link.is_empty() {
+        item.link = url;
+    }
 }
 
 fn is_http(link: &str) -> bool {
