@@ -1667,6 +1667,25 @@ impl Manager {
             {
                 continue;
             }
+            if crate::rss::is_torrent_link(&item.link) {
+                // A torrent item becomes a torrent task, filtered and deduped
+                // exactly like a direct link: the feed does not care which
+                // engine ends up downloading it.
+                let created = self
+                    .torrent_add(json!({
+                        "url": item.link,
+                        "destination_dir": feed.destination,
+                    }))
+                    .await;
+                match created {
+                    Ok(_) => {
+                        let _ = self.store.mark_rss_seen(&feed.id, item.dedup_key());
+                        added += 1;
+                    }
+                    Err(_) => continue,
+                }
+                continue;
+            }
             let params = AddDownloadParams {
                 url: item.link.clone(),
                 destination_dir: Some(feed.destination.clone()),
