@@ -14,17 +14,37 @@ La barra no se oculta con `set_visible(false)`: `GtkSearchBar` revela su conteni
 ## Paquetes
 
 La barra lateral lista los paquetes con su nombre y cuántas descargas agrupan. Sobre el
-seleccionado: **Pausar**, **Reanudar** y **Eliminar**. Eliminar un paquete **nunca** borra
-archivos (`delete_file: false`), y las acciones colectivas omiten las tareas cuyo estado no
-admite la operación.
+seleccionado: **Pausar**, **Reanudar**, **Cancelar** y **Eliminar**, y además **Paquete
+nuevo** y **Renombrar**, que piden el nombre antes de llamar al daemon. Eliminar un paquete
+**nunca** borra archivos (`delete_file: false`), y las acciones colectivas omiten las tareas
+cuyo estado no admite la operación.
 
-Límite: no filtra la lista de descargas por paquete.
+Seleccionar un paquete **filtra la lista de descargas por ese paquete** (Fase 3); la primera
+fila, «Todos los paquetes», quita el filtro. El detalle de una descarga permite moverla de
+paquete con su selector (`package.assign`).
+
+## Alta por tipos
+
+El diálogo de alta pregunta el **tipo** (Fase 3): Automático, Archivo, Vídeo o audio,
+Torrent o Galería. Un enlace magnet o un `.torrent` es siempre un torrent, diga lo que
+diga el selector. Cada tipo llama a su método (`download.add`, `media.add`, `torrent.add`,
+`gallery.add`) y solo muestra las filas que ese tipo usa: la galería es solo la URL, el
+torrent no tiene nombre de archivo ni conexiones, y la programación vale para archivo y
+vídeo. El inventario completo de métodos y su superficie está en
+[`ipc-gui-inventory.md`](ipc-gui-inventory.md).
+
+En el detalle de una tarea pausada, fallida o pendiente, **Conservar lo descargado**
+(`download.keep`) cierra la tarea como completada con los bytes que ya están en disco.
 
 ## Debrid al agregar
 
 Si hay proveedor configurado y con token, el diálogo de alta resuelve el enlace antes de
 encolar. Si el proveedor falla o devuelve algo que no es `https`, se descarga la URL original
 sin mostrar error.
+
+En Preferencias, el proveedor se elige entre los cinco que el daemon acepta (RealDebrid,
+AllDebrid, TorBox, Premiumize y MegaDebrid) y **Borrar token** elimina el token guardado
+del proveedor elegido (`debrid.token.clear`) (Fase 3).
 
 ## VPN en el encabezado
 
@@ -50,18 +70,24 @@ Al emparejar se muestra la URL de emparejamiento, el token **una sola vez** (con
 correspondiente) y un QR dibujado con el codificador Rust incluido: no hace falta `qrencode`.
 Revocar invalida el token en el daemon y limpia la pantalla.
 
+El botón **Generar código** acuña un código de emparejamiento por dispositivo
+(`remote.pair.code`), y la sección **Dispositivos emparejados** lista los dispositivos de
+`remote.devices` con su última actividad y un **Revocar** individual
+(`remote.device.revoke`) (Fase 3).
+
 Los campos son seleccionables y el atajo de copiado del sistema alcanza; no hay botón propio.
 
 ## Suscripciones RSS
 
 El panel lista nombre, URL, destino y último sondeo, y ofrece **Comprobar ahora**, **Quitar** y
-un formulario de alta con nombre, URL, filtro y destino.
+un formulario de alta con nombre, URL, filtro y destino. Si el último sondeo de un feed falló,
+la fila muestra el error y cuándo pasó: el daemon lo guarda por feed (`last_error` en
+`rss.feed.list`, esquema v12) en vez de perderlo al cerrar el panel (Fase 3).
 
 El panel no descarga feeds: usa los métodos del daemon (`rss.feed.list`, `rss.feed.add`,
 `rss.feed.remove`, `rss.check_now`), así que las reglas SSRF siguen en un solo lugar. Cuando una
 comprobación falla, se muestra cuántos feeds no se pudieron leer y el código del error en vez
 de una lista vacía.
 
-Límites: no se edita una suscripción (hay que quitarla y recrearla), el estado de error no se
-guarda en la base —sobrevive solo a la comprobación que lo produjo— y la URL se valida en el
+Límites: no se edita una suscripción (hay que quitarla y recrearla) y la URL se valida en el
 daemon, no en la ventana.
