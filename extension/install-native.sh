@@ -8,6 +8,12 @@
 #
 # The Chromium family uses allowed_origins with the extension id derived from the
 # stable manifest key; Firefox uses allowed_extensions with the gecko id.
+#
+# Firefox reads per-user manifests from ~/.mozilla/native-messaging-hosts (not
+# from XDG_CONFIG_HOME); the Chromium family reads them from its config dir.
+# Browsers packaged as Snap (Ubuntu ships firefox and chromium as snap shims in
+# /usr/bin) cannot launch a native host from outside their sandbox, so they are
+# detected and reported instead of being handed a manifest they would never use.
 set -euo pipefail
 
 HOST_NAME="io.github.wilkin.segmenta"
@@ -55,7 +61,9 @@ done
 
 CONFIG_HOME="${XDG_CONFIG_HOME:-${HOME}/.config}"
 
-# browser-command:relative-config-dir:family
+# browser-command:relative-dir:family
+# A relative dir starting with a dot resolves under $HOME (Firefox); anything
+# else resolves under the XDG config home (the Chromium family).
 BROWSERS=(
   "google-chrome|google-chrome/NativeMessagingHosts|chromium"
   "chromium|chromium/NativeMessagingHosts|chromium"
@@ -64,12 +72,26 @@ BROWSERS=(
   "microsoft-edge|microsoft-edge/NativeMessagingHosts|chromium"
   "vivaldi|vivaldi/NativeMessagingHosts|chromium"
   "opera|opera/NativeMessagingHosts|chromium"
-  "firefox|mozilla/native-messaging-hosts|firefox"
+  "firefox|.mozilla/native-messaging-hosts|firefox"
 )
 
 manifest_path() {
   local relative_dir="$1"
-  echo "${CONFIG_HOME}/${relative_dir}/${HOST_NAME}.json"
+  case "$relative_dir" in
+    .*) echo "${HOME}/${relative_dir}/${HOST_NAME}.json" ;;
+    *) echo "${CONFIG_HOME}/${relative_dir}/${HOST_NAME}.json" ;;
+  esac
+}
+
+# Ubuntu's snap browsers keep a small shell shim at the usual command path
+# that only forwards to /snap/bin; the real browser lives inside the snap
+# sandbox and cannot spawn the native host. Detect the shim by its content:
+# a real browser binary is never a tiny script naming the snap launcher.
+is_snap_shim() {
+  local candidate="$1"
+  [ -f "$candidate" ] || return 1
+  [ "$(stat -c %s "$candidate" 2>/dev/null || echo 0)" -lt 8192 ] || return 1
+  grep -q '/snap/bin/' "$candidate" 2>/dev/null
 }
 
 print_all() {
@@ -146,15 +168,21 @@ JSON
 }
 
 installed=0
+skipped_snap=0
 for entry in "${BROWSERS[@]}"; do
   IFS='|' read -r command relative_dir family <<<"$entry"
-  if command -v "$command" >/dev/null 2>&1; then
-    write_manifest "$(manifest_path "$relative_dir")" "$family"
-    installed=$((installed + 1))
+  resolved="$(command -v "$command" 2>/dev/null || true)"
+  [ -n "$resolved" ] || continue
+  if is_snap_shim "$resolved"; then
+    echo "install-native.sh: skipped ${command}: it is a Snap package and cannot run the native host from its sandbox." >&2
+    skipped_snap=$((skipped_snap + 1))
+    continue
   fi
+  write_manifest "$(manifest_path "$relative_dir")" "$family"
+  installed=$((installed + 1))
 done
 
-if [ "$installed" -eq 0 ]; then
+if [ "$installed" -eq 0 ] && [ "$skipped_snap" -eq 0 ]; then
   echo "install-native.sh: no supported browser was found in PATH." >&2
   echo "install-native.sh: run with --print to see the expected manifest paths." >&2
   exit 0
