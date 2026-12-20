@@ -201,6 +201,72 @@ async fn probe_add_playlist_and_private_media() {
     );
     assert!(Path::new(&second.final_path).exists());
 
+    // Fase 1: with the video options set, the download argv carries the cookies
+    // source, the subtitle flags and the audio language in the format selector.
+    // The manager keeps its own settings copy, so this goes through the RPC,
+    // exactly like a preferences change in the GUI.
+    manager
+        .call(
+            "settings.update",
+            Some(json!({
+                "video_cookies_source": "browser",
+                "video_cookies_browser": "firefox",
+                "video_subtitles_mode": "embed",
+                "video_subtitles_lang": "es.*,en.*",
+                "video_audio_lang": "es"
+            })),
+        )
+        .await
+        .expect("video settings update");
+    let added = manager
+        .call(
+            "media.add",
+            Some(json!({"url":"https://www.youtube.com/watch?v=abc","mode":"video","height":720})),
+        )
+        .await
+        .expect("add with video options");
+    let task_id = added["task_id"].as_str().unwrap().to_string();
+    let mut status = String::new();
+    for _ in 0..60 {
+        let value = manager
+            .call("media.status", Some(json!({"task_id": task_id})))
+            .await
+            .expect("status");
+        status = value["status"].as_str().unwrap_or_default().to_string();
+        if status == "completed" || status == "failed" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(status, "completed", "{status}");
+    let video_args = std::fs::read_to_string(&args_file).unwrap_or_default();
+    assert!(
+        video_args.contains("--cookies-from-browser\nfirefox"),
+        "argv: {video_args}"
+    );
+    assert!(video_args.contains("--write-subs"), "argv: {video_args}");
+    assert!(video_args.contains("--embed-subs"), "argv: {video_args}");
+    assert!(
+        video_args.contains("--sub-langs\nes.*,en.*"),
+        "argv: {video_args}"
+    );
+    assert!(
+        video_args.contains("ba[language^=es]"),
+        "argv: {video_args}"
+    );
+    // Restore the default options so the playlist sections below stay historical.
+    manager
+        .call(
+            "settings.update",
+            Some(json!({
+                "video_cookies_source": "none",
+                "video_subtitles_mode": "off",
+                "video_audio_lang": ""
+            })),
+        )
+        .await
+        .expect("video settings restore");
+
     // Probing a playlist must stop at the requested bound: a full `-J` walk aborts
     // when a later entry is private (the PL590/PLbpi failures in live QA).
     let probed_playlist = manager

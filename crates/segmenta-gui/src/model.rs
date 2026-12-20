@@ -906,6 +906,22 @@ fn default_true() -> bool {
     true
 }
 
+fn default_cookies_source() -> String {
+    "none".to_string()
+}
+
+fn default_cookies_browser() -> String {
+    "chromium".to_string()
+}
+
+fn default_subtitles_mode() -> String {
+    "off".to_string()
+}
+
+fn default_subtitles_lang() -> String {
+    "es.*,en.*".to_string()
+}
+
 /// Settings payload as reported by the daemon.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 pub struct Settings {
@@ -962,6 +978,24 @@ pub struct Settings {
     pub proxy_url: Option<String>,
     #[serde(default)]
     pub postprocess_command: Vec<String>,
+    /// Where video downloads get their cookies: `none`, `browser` or `file`.
+    #[serde(default = "default_cookies_source")]
+    pub video_cookies_source: String,
+    /// Browser yt-dlp reads cookies from when the source is `browser`.
+    #[serde(default = "default_cookies_browser")]
+    pub video_cookies_browser: String,
+    /// Path of the Netscape cookies file when the source is `file`.
+    #[serde(default)]
+    pub video_cookies_file: String,
+    /// Subtitles for video downloads: `off`, `download` or `embed`.
+    #[serde(default = "default_subtitles_mode")]
+    pub video_subtitles_mode: String,
+    /// `--sub-langs` patterns for subtitle downloads.
+    #[serde(default = "default_subtitles_lang")]
+    pub video_subtitles_lang: String,
+    /// Preferred audio language; empty is no preference.
+    #[serde(default)]
+    pub video_audio_lang: String,
 }
 
 impl Settings {

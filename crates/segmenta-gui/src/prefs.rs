@@ -320,6 +320,19 @@ pub fn present(
             }
         }),
     );
+    // Video downloads (Fase 1): cookies, subtitles and audio language. The page
+    // persists immediately through `settings.update`, like every other page.
+    let video = video_page(
+        parent,
+        &settings,
+        Rc::new({
+            let bus = Rc::clone(&bus);
+            let client = Arc::clone(&client);
+            move |patch: Value| {
+                bus.spawn(&client, "settings.update", patch);
+            }
+        }),
+    );
     // DNS settings: persists immediately through `settings.update`.
     let dns_save: Rc<dyn Fn(Value)> = Rc::new({
         let bus = Rc::clone(&bus);
@@ -363,6 +376,7 @@ pub fn present(
     add_bottom_inset(&capture);
     add_bottom_inset(&browsers_page_widget);
     add_bottom_inset(&antivirus.page);
+    add_bottom_inset(&video.page);
     add_bottom_inset(&dns.page);
     add_bottom_inset(&site_rules.page);
     add_bottom_inset(&site_logins.page);
@@ -373,6 +387,7 @@ pub fn present(
     dialog.add(&capture);
     dialog.add(&browsers_page_widget);
     dialog.add(&antivirus.page);
+    dialog.add(&video.page);
     dialog.add(&dns.page);
     dialog.add(&site_rules.page);
     dialog.add(&site_logins.page);
@@ -1435,6 +1450,225 @@ pub fn antivirus_page(
         enabled,
         timeout,
         quarantine,
+    }
+}
+
+/// The Video page controls, exposed for tests.
+pub struct VideoPage {
+    /// The page widget.
+    pub page: adw::PreferencesPage,
+    /// The single group on the page.
+    pub group: adw::PreferencesGroup,
+    /// Cookies source: none, browser or file.
+    pub cookies_source: adw::ComboRow,
+    /// Browser yt-dlp reads cookies from.
+    pub cookies_browser: adw::ComboRow,
+    /// Cookies file row (shows the chosen path).
+    pub cookies_file: adw::ActionRow,
+    /// Subtitle mode: off, download or embed.
+    pub subtitles_mode: adw::ComboRow,
+    /// Subtitle language patterns.
+    pub subtitles_lang: adw::EntryRow,
+    /// Preferred audio language.
+    pub audio_lang: adw::EntryRow,
+}
+
+/// Cookie sources in combo order; the index is the persisted token.
+const VIDEO_COOKIE_SOURCES: [&str; 3] = ["none", "browser", "file"];
+/// Browsers yt-dlp can read cookies from, in combo order.
+const VIDEO_COOKIE_BROWSERS: [&str; 9] = [
+    "brave", "chrome", "chromium", "edge", "firefox", "opera", "safari", "vivaldi", "whale",
+];
+/// Subtitle modes in combo order; the index is the persisted token.
+const VIDEO_SUBTITLE_MODES: [&str; 3] = ["off", "download", "embed"];
+
+fn index_of(list: &[&str], value: &str, fallback: u32) -> u32 {
+    list.iter()
+        .position(|item| *item == value)
+        .map(|index| index as u32)
+        .unwrap_or(fallback)
+}
+
+/// Builds the Video page (Fase 1).
+///
+/// `save` receives the `settings.update` patch for one control; the caller
+/// decides how to send it, so the page stays testable without a daemon. Only
+/// the browser name and the file path are settings: the cookie values are read
+/// by yt-dlp at download time and never enter the daemon or this dialog.
+pub fn video_page(
+    parent: &adw::ApplicationWindow,
+    settings: &Settings,
+    save: std::rc::Rc<dyn Fn(serde_json::Value)>,
+) -> VideoPage {
+    let page = adw::PreferencesPage::builder()
+        .title(tr(locale(), Msg::PrefsVideo))
+        .icon_name("video-x-generic-symbolic")
+        .build();
+    let group = adw::PreferencesGroup::builder()
+        .title(tr(locale(), Msg::PrefsVideo))
+        .description(tr(locale(), Msg::VideoSectionHint))
+        .build();
+
+    let source_labels = gtk::StringList::new(&[
+        tr(locale(), Msg::VideoCookiesNone),
+        tr(locale(), Msg::VideoCookiesFromBrowser),
+        tr(locale(), Msg::VideoCookiesFromFile),
+    ]);
+    let cookies_source = adw::ComboRow::builder()
+        .title(tr(locale(), Msg::VideoCookiesSource))
+        .subtitle(tr(locale(), Msg::VideoCookiesSourceHint))
+        .model(&source_labels)
+        .selected(index_of(
+            &VIDEO_COOKIE_SOURCES,
+            &settings.video_cookies_source,
+            0,
+        ))
+        .build();
+    group.add(&cookies_source);
+
+    let browser_names = gtk::StringList::new(&VIDEO_COOKIE_BROWSERS);
+    let cookies_browser = adw::ComboRow::builder()
+        .title(tr(locale(), Msg::VideoCookiesBrowser))
+        .subtitle(tr(locale(), Msg::VideoCookiesBrowserHint))
+        .model(&browser_names)
+        .selected(index_of(
+            &VIDEO_COOKIE_BROWSERS,
+            &settings.video_cookies_browser,
+            2,
+        ))
+        .sensitive(settings.video_cookies_source == "browser")
+        .build();
+    group.add(&cookies_browser);
+
+    let cookies_file = adw::ActionRow::builder()
+        .title(tr(locale(), Msg::VideoCookiesFile))
+        .subtitle(if settings.video_cookies_file.is_empty() {
+            tr(locale(), Msg::VideoCookiesFileHint).to_string()
+        } else {
+            settings.video_cookies_file.clone()
+        })
+        .activatable(true)
+        .sensitive(settings.video_cookies_source == "file")
+        .build();
+    cookies_file.add_suffix(&gtk::Image::from_icon_name("document-open-symbolic"));
+    group.add(&cookies_file);
+
+    let subtitle_labels = gtk::StringList::new(&[
+        tr(locale(), Msg::VideoSubtitlesOff),
+        tr(locale(), Msg::VideoSubtitlesDownload),
+        tr(locale(), Msg::VideoSubtitlesEmbed),
+    ]);
+    let subtitles_mode = adw::ComboRow::builder()
+        .title(tr(locale(), Msg::VideoSubtitlesMode))
+        .model(&subtitle_labels)
+        .selected(index_of(
+            &VIDEO_SUBTITLE_MODES,
+            &settings.video_subtitles_mode,
+            0,
+        ))
+        .build();
+    group.add(&subtitles_mode);
+
+    let subtitles_lang = adw::EntryRow::builder()
+        .title(tr(locale(), Msg::VideoSubtitlesLang))
+        .text(&settings.video_subtitles_lang)
+        .build();
+    group.add(&subtitles_lang);
+    group.add(&hint_label(locale(), Msg::VideoSubtitlesLangHint));
+
+    let audio_lang = adw::EntryRow::builder()
+        .title(tr(locale(), Msg::VideoAudioLang))
+        .text(&settings.video_audio_lang)
+        .build();
+    group.add(&audio_lang);
+    group.add(&hint_label(locale(), Msg::VideoAudioLangHint));
+
+    {
+        let save = std::rc::Rc::clone(&save);
+        let browser_row = cookies_browser.clone();
+        let file_row = cookies_file.clone();
+        cookies_source.connect_selected_notify(move |row| {
+            browser_row.set_sensitive(row.selected() == 1);
+            file_row.set_sensitive(row.selected() == 2);
+            let name = VIDEO_COOKIE_SOURCES
+                .get(row.selected() as usize)
+                .copied()
+                .unwrap_or("none");
+            save(serde_json::json!({ "video_cookies_source": name }));
+        });
+    }
+    {
+        let save = std::rc::Rc::clone(&save);
+        cookies_browser.connect_selected_notify(move |row| {
+            let name = VIDEO_COOKIE_BROWSERS
+                .get(row.selected() as usize)
+                .copied()
+                .unwrap_or("chromium");
+            save(serde_json::json!({ "video_cookies_browser": name }));
+        });
+    }
+    {
+        // Cookies file: portal file picker, then `settings.update` with the path.
+        let parent_window = parent.clone();
+        let row_for_picker = cookies_file.clone();
+        let save_file = std::rc::Rc::clone(&save);
+        cookies_file.connect_activated(move |_| {
+            let chooser = gtk::FileDialog::builder()
+                .title(tr(locale(), Msg::VideoCookiesChooseFile))
+                .modal(true)
+                .build();
+            let row = row_for_picker.clone();
+            let save = std::rc::Rc::clone(&save_file);
+            chooser.open(
+                Some(&parent_window),
+                None::<&gtk::gio::Cancellable>,
+                move |result| {
+                    let Ok(file) = result else {
+                        return;
+                    };
+                    let Some(path) = file.path() else {
+                        return;
+                    };
+                    let path = path.to_string_lossy().to_string();
+                    row.set_subtitle(&path);
+                    save(serde_json::json!({ "video_cookies_file": path }));
+                },
+            );
+        });
+    }
+    {
+        let save = std::rc::Rc::clone(&save);
+        subtitles_mode.connect_selected_notify(move |row| {
+            let name = VIDEO_SUBTITLE_MODES
+                .get(row.selected() as usize)
+                .copied()
+                .unwrap_or("off");
+            save(serde_json::json!({ "video_subtitles_mode": name }));
+        });
+    }
+    {
+        let save = std::rc::Rc::clone(&save);
+        subtitles_lang.connect_apply(move |row| {
+            save(serde_json::json!({ "video_subtitles_lang": row.text().trim() }));
+        });
+    }
+    {
+        let save = std::rc::Rc::clone(&save);
+        audio_lang.connect_apply(move |row| {
+            save(serde_json::json!({ "video_audio_lang": row.text().trim() }));
+        });
+    }
+
+    page.add(&group);
+    VideoPage {
+        page,
+        group,
+        cookies_source,
+        cookies_browser,
+        cookies_file,
+        subtitles_mode,
+        subtitles_lang,
+        audio_lang,
     }
 }
 

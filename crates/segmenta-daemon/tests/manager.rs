@@ -850,6 +850,76 @@ async fn settings_expose_capture_confirm_and_the_widened_extension_list() {
     );
 }
 
+/// Fase 1: the video download options are settings with defaults, a writable
+/// catalog entry each, and validation that rejects unknown tokens.
+#[tokio::test]
+async fn settings_expose_the_video_download_options() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = harness(dir.path());
+
+    let defaults = call(&h.manager, "settings.get", json!({})).await.unwrap();
+    assert_eq!(defaults["video_cookies_source"], json!("none"));
+    assert_eq!(defaults["video_cookies_browser"], json!("chromium"));
+    assert_eq!(defaults["video_cookies_file"], json!(""));
+    assert_eq!(defaults["video_subtitles_mode"], json!("off"));
+    assert_eq!(defaults["video_subtitles_lang"], json!("es.*,en.*"));
+    assert_eq!(defaults["video_audio_lang"], json!(""));
+
+    let updated = call(
+        &h.manager,
+        "settings.update",
+        json!({
+            "video_cookies_source": "browser",
+            "video_cookies_browser": "firefox",
+            "video_subtitles_mode": "embed",
+            "video_subtitles_lang": "es.*",
+            "video_audio_lang": "es-419"
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(updated["video_cookies_source"], json!("browser"));
+    assert_eq!(updated["video_cookies_browser"], json!("firefox"));
+    assert_eq!(updated["video_subtitles_mode"], json!("embed"));
+    assert_eq!(updated["video_audio_lang"], json!("es-419"));
+
+    // Unknown tokens and unsafe values are rejected at the settings boundary.
+    for bad in [
+        json!({ "video_cookies_source": "vault" }),
+        json!({ "video_cookies_browser": "netscape" }),
+        json!({ "video_subtitles_mode": "burn" }),
+        json!({ "video_subtitles_lang": "es; rm -rf" }),
+        json!({ "video_audio_lang": "espanol!" }),
+        json!({ "video_cookies_file": "relative/cookies.txt" }),
+    ] {
+        let error = call(&h.manager, "settings.update", bad.clone())
+            .await
+            .expect_err("must reject");
+        assert_eq!(error.0, -32602, "patch {bad}: {error:?}");
+    }
+
+    // A cookies file source pointing at a missing file fails the add with the
+    // way out, before any backend run.
+    call(
+        &h.manager,
+        "settings.update",
+        json!({ "video_cookies_source": "file", "video_cookies_file": "/nonexistent/cookies.txt" }),
+    )
+    .await
+    .unwrap();
+    let error = call(
+        &h.manager,
+        "media.add",
+        json!({ "url": "https://www.youtube.com/watch?v=abc", "mode": "video" }),
+    )
+    .await
+    .expect_err("a missing cookies file must fail the add");
+    assert!(
+        format!("{error:?}").contains("cookies file"),
+        "the error must name the cookies file: {error:?}"
+    );
+}
+
 #[tokio::test]
 async fn torrent_task_progress_reports_real_speed_and_finished_reports_zero() {
     let dir = tempfile::tempdir().unwrap();
