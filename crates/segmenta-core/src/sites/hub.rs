@@ -93,7 +93,7 @@ fn release_assets(body: &str) -> Option<Vec<Asset>> {
             sha256,
         });
     }
-    out.sort_by(|a, b| b.size.cmp(&a.size));
+    out.sort_by_key(|a| std::cmp::Reverse(a.size));
     Some(out)
 }
 
