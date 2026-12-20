@@ -26,6 +26,8 @@ const LABELS = {
   downloadsTitle: 'Descargas recientes',
   downloadsEmpty: 'No hay descargas todavía.',
   downloadsError: 'No se pudo consultar el daemon.',
+  errorDaemonUnavailable: 'El servicio de Segmenta no está disponible.',
+  errorHostUnavailable: 'No se encontró el host nativo de Segmenta.',
   downloadsRefresh: 'Actualizar',
   downloadsPaused: 'En pausa',
   downloadsCompleted: 'Completada',
@@ -126,7 +128,7 @@ export default function suite({ test }) {
     }
     return {
       ok: true,
-      result: [
+      data: [
         { task_id: TASK_ID, filename: 'a.bin', status: 'downloading', downloaded_bytes: 50, total_bytes: 100 },
         { task_id: OTHER_ID, filename: 'b.bin', status: 'paused', downloaded_bytes: 0, total_bytes: 0 },
       ],
@@ -145,7 +147,7 @@ export default function suite({ test }) {
     if (message.type === 'segmenta.list') {
       return {
         ok: true,
-        result: [
+        data: [
           { task_id: TASK_ID, filename: 'a.bin', status: 'downloading', downloaded_bytes: 1, total_bytes: 2 },
           { task_id: OTHER_ID, filename: 'b.bin', status: 'paused', downloaded_bytes: 0, total_bytes: 0 },
         ],
@@ -167,8 +169,28 @@ export default function suite({ test }) {
   assert.deepEqual(plain(action), { type: 'segmenta.action', action: 'pause', taskId: TASK_ID });
 });
 
+  test('a stopped daemon is an explained state, not an empty list', async () => {
+  const daemonDown = await bootPopup(() => ({
+    ok: false,
+    error: { code: 'ERR_DAEMON_UNAVAILABLE', message: 'daemon is not available' },
+  }));
+  assert.equal(
+    daemonDown.dom.nodes.get('downloads-list').children[0].textContent,
+    'El servicio de Segmenta no está disponible.'
+  );
+
+  const hostMissing = await bootPopup(() => ({
+    ok: false,
+    error: { code: 'ERR_HOST_UNAVAILABLE', message: 'native host is not available' },
+  }));
+  assert.equal(
+    hostMissing.dom.nodes.get('downloads-list').children[0].textContent,
+    'No se encontró el host nativo de Segmenta.'
+  );
+});
+
   test('reports an empty list and a daemon failure without inventing rows', async () => {
-  const empty = await bootPopup(() => ({ ok: true, result: [] }));
+  const empty = await bootPopup(() => ({ ok: true, data: [] }));
   assert.equal(
     empty.dom.nodes.get('downloads-list').children[0].textContent,
     'No hay descargas todavía.'
