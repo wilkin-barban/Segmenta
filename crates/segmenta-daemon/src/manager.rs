@@ -4703,6 +4703,7 @@ impl Manager {
         let path = record.final_path.clone();
         let task_cancel = cancel.clone();
         let sequential = settings.torrent_sequential;
+        let file_count = files.len();
         let vpn = vpn_interface(&settings);
         let wake = Arc::clone(&self.scheduler_wake);
         let debrid_http = Arc::clone(&self.debrid_http);
@@ -4776,9 +4777,16 @@ impl Manager {
                     let session = crate::torrent::shared_session(&session_dir, vpn.as_deref())
                         .await
                         .map_err(|err| (1044, err))?;
-                    crate::torrent::run_torrent(session, source, task_cancel, sequential, |line| {
-                        pipeline.report(line.downloaded, Some(line.total));
-                    })
+                    crate::torrent::run_torrent(
+                        session,
+                        source,
+                        task_cancel,
+                        sequential,
+                        file_count,
+                        |line| {
+                            pipeline.report(line.downloaded, Some(line.total));
+                        },
+                    )
                     .await
                     .map_err(|err| (1044, err))
                 }

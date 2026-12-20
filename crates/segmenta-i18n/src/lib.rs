@@ -152,6 +152,17 @@ catalog! {
         pt: "Provedor"
     },
     PrefsVpn => { en: "VPN", es: "VPN", pt: "VPN" },
+    PrefsTorrents => { en: "Torrents", es: "Torrents", pt: "Torrents" },
+    TorrentSequential => {
+        en: "Sequential download",
+        es: "Descarga secuencial",
+        pt: "Download sequencial"
+    },
+    TorrentSequentialHint => {
+        en: "Prioritizes the first pieces of every file, so playback can start before the torrent finishes.",
+        es: "Prioriza las primeras piezas de cada archivo, para poder reproducir antes de que el torrent termine.",
+        pt: "Prioriza as primeiras peças de cada arquivo, para reproduzir antes de o torrent terminar."
+    },
     PrefsDebrid => { en: "Debrid", es: "Debrid", pt: "Debrid" },
     DebridToken => {
         en: "API token",
