@@ -106,6 +106,8 @@ struct DemoState {
     vpn: Option<Value>,
     /// `remote.status` answer for the tests.
     remote: Option<Value>,
+    /// `remote.devices` answer for the tests (Fase 3 device list).
+    remote_devices: Vec<Value>,
     /// `rss.feed.list` answer, and whether `rss.check_now` fails.
     rss_feeds: Vec<Value>,
     rss_check_fails: bool,
@@ -209,6 +211,25 @@ impl DemoClient {
             .unwrap_or_else(|err| err.into_inner())
             .packages = packages;
         client
+    }
+
+    /// A client that answers `remote.devices` with these devices.
+    pub fn with_remote_devices(devices: Vec<Value>) -> DemoClient {
+        let client = DemoClient::empty();
+        client
+            .state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .remote_devices = devices;
+        client
+    }
+
+    /// Replace the `remote.devices` answer, keeping whatever else the client carries.
+    pub fn set_remote_devices(&self, devices: Vec<Value>) {
+        self.state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .remote_devices = devices;
     }
 
     /// Replace the `package.list` answer, keeping whatever else the client carries.
@@ -422,6 +443,7 @@ impl Client for DemoClient {
             "download.pause" => Self::set_status(&mut state, &params, "paused"),
             "download.resume" => Self::set_status(&mut state, &params, "downloading"),
             "download.cancel" => Self::set_status(&mut state, &params, "cancelled"),
+            "download.keep" => Self::set_status(&mut state, &params, "completed"),
             "download.delete" => {
                 let task_id = params
                     .get("task_id")
@@ -575,6 +597,102 @@ impl Client for DemoClient {
                     }
                 }
                 Ok(json!({ "package_id": id }))
+            }
+            "remote.devices" => Ok(Value::Array(state.remote_devices.clone())),
+            "remote.device.revoke" => {
+                let id = params
+                    .get("task_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let before = state.remote_devices.len();
+                state
+                    .remote_devices
+                    .retain(|device| device["id"].as_str() != Some(id.as_str()));
+                Ok(json!({ "id": id, "removed": state.remote_devices.len() < before }))
+            }
+            "remote.pair.code" => Ok(json!({
+                "code": "12345678",
+                "expires_in_seconds": 600,
+                "pairing_url": "https://192.168.0.5:8766/pair"
+            })),
+            "debrid.token.clear" => Ok(json!({ "cleared": true })),
+            "media.add" => Ok(json!({
+                "task_id": format!("demo-media-{}", state.rows.len() + 1),
+                "filename": "video.mp4"
+            })),
+            "torrent.add" => Ok(json!({
+                "task_id": format!("demo-torrent-{}", state.rows.len() + 1),
+                "filename": "torrent"
+            })),
+            "gallery.add" => Ok(json!({
+                "task_id": format!("demo-gallery-{}", state.rows.len() + 1),
+                "filename": "gallery"
+            })),
+            "package.assign" => {
+                let task_id = params
+                    .get("task_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let package_id = params
+                    .get("package_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                for row in state.rows.iter_mut() {
+                    if row["task_id"].as_str() == Some(task_id.as_str()) {
+                        row["package_id"] = json!(package_id);
+                    }
+                }
+                Ok(json!({ "package_id": package_id, "task_id": task_id }))
+            }
+            "package.create" => {
+                let name = params
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let id = format!("demo-package-{}", state.packages.len() + 1);
+                state.packages.push(json!({
+                    "package_id": id,
+                    "name": name,
+                    "downloads": 0,
+                    "state": "active",
+                    "source": "manual"
+                }));
+                Ok(json!({ "package_id": id }))
+            }
+            "package.rename" => {
+                let id = params
+                    .get("package_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let name = params
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                for package in state.packages.iter_mut() {
+                    if package["package_id"].as_str() == Some(id.as_str()) {
+                        package["name"] = json!(name);
+                    }
+                }
+                Ok(json!({ "package_id": id }))
+            }
+            "package.cancel" => {
+                let id = params
+                    .get("package_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                for package in state.packages.iter_mut() {
+                    if package["package_id"].as_str() == Some(id.as_str()) {
+                        package["state"] = json!("cancelled");
+                    }
+                }
+                Ok(json!({ "package_id": id, "cancelled": true }))
             }
             "debrid.status" => Ok(state.debrid.clone().unwrap_or_else(
                 || json!({ "provider": "none", "configured": false, "has_token": false }),

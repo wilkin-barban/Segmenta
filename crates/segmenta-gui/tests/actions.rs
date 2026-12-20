@@ -648,3 +648,109 @@ fn the_menu_opens_the_remote_and_rss_dialogs() {
         window.close_rss_dialog();
     });
 }
+
+#[test]
+fn selecting_a_package_filters_the_download_list() {
+    run_gui("package_filter", || {
+        let application = app("io.github.wilkin.Segmenta.PackageFilter");
+        let mut inside = row("a", "completed", "inside.iso");
+        inside["package_id"] = json!("pkg-1");
+        let mut other = row("b", "completed", "other.iso");
+        other["package_id"] = json!("pkg-2");
+        let loose = row("c", "completed", "loose.iso");
+        let fake = DemoClient::with_downloads(vec![inside, other, loose]);
+        fake.set_packages(vec![
+            json!({"package_id": "pkg-1", "name": "Bundle", "source": "cnl2", "downloads": 1}),
+            json!({"package_id": "pkg-2", "name": "Gallery", "source": "gallery", "downloads": 1}),
+        ]);
+        let window = ready_window(&application, &fake, 3);
+        window.reload_packages();
+        assert!(
+            pump_until(|| window.packages().len() == 2, Duration::from_secs(3)),
+            "the packages never loaded"
+        );
+        assert_eq!(window.rows().len(), 3, "no filter yet: everything shows");
+
+        // Selecting a package shows only its downloads (Fase 3).
+        window.select_package(0);
+        assert!(
+            pump_until(|| window.rows().len() == 1, Duration::from_secs(3)),
+            "the filter never applied: {:?}",
+            window.rows()
+        );
+        assert_eq!(window.rows()[0].task_id, "a");
+
+        window.select_package(1);
+        assert!(
+            pump_until(
+                || window.rows().len() == 1 && window.rows()[0].task_id == "b",
+                Duration::from_secs(3)
+            ),
+            "the second package never filtered"
+        );
+
+        // Cancelling a package goes out for the selected one (Fase 3).
+        window.package_action("cancel");
+        assert!(
+            pump_until(
+                || !fake.calls_to("package.cancel").is_empty(),
+                Duration::from_secs(3)
+            ),
+            "no package.cancel was sent"
+        );
+        assert_eq!(fake.calls_to("package.cancel")[0]["package_id"], "pkg-2");
+    });
+}
+
+#[test]
+fn the_remote_dialog_lists_devices_and_revokes_them_one_by_one() {
+    run_gui("remote_devices", || {
+        let application = app("io.github.wilkin.Segmenta.RemoteDevices");
+        let fake = DemoClient::with_downloads(vec![row("a", "downloading", "ubuntu.iso")]);
+        fake.set_remote_devices(vec![
+            json!({"id": "dev-1", "name": "Pixel", "paired_at": "2026-12-01", "last_seen_at": "2026-12-20"}),
+            json!({"id": "dev-2", "name": "Tablet", "paired_at": "2026-12-02", "last_seen_at": null}),
+        ]);
+        let window = ready_window(&application, &fake, 1);
+
+        window.open_remote_dialog();
+        assert!(
+            pump_until(
+                || window.remote_device_names().len() == 2,
+                Duration::from_secs(3)
+            ),
+            "the devices never listed: {:?}",
+            window.remote_device_names()
+        );
+        assert_eq!(window.remote_device_names(), vec!["Pixel", "Tablet"]);
+
+        // Revoking one device leaves the other paired (Fase 3).
+        window.click_remote_device_revoke(0);
+        assert!(
+            pump_until(
+                || window.remote_device_names() == vec!["Tablet".to_string()],
+                Duration::from_secs(3)
+            ),
+            "the revoked device never left: {:?}",
+            window.remote_device_names()
+        );
+        let sent = fake.calls_to("remote.device.revoke");
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["task_id"], "dev-1");
+
+        // The per-device pairing code is minted from the same dialog (Fase 3).
+        window.click_remote_pair_code();
+        assert!(
+            pump_until(
+                || !fake.calls_to("remote.pair.code").is_empty(),
+                Duration::from_secs(3)
+            ),
+            "no remote.pair.code was sent"
+        );
+        assert!(
+            pump_until(|| window.remote_token_shown(), Duration::from_secs(3)),
+            "the pairing code never showed"
+        );
+        window.close_remote_dialog();
+    });
+}

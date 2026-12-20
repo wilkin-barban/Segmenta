@@ -117,6 +117,12 @@ struct Inner {
     filter: Cell<Filter>,
     query: RefCell<String>,
     queue: RefCell<Option<String>>,
+    /// Package filter (Fase 3): id of the package whose downloads are shown.
+    package: RefCell<Option<String>>,
+    /// Guards the package sidebar rebuild, like `rebuilding_queues`.
+    rebuilding_packages: Cell<bool>,
+    /// The new/rename package name prompt, while it is open.
+    package_dialog: RefCell<Option<adw::Dialog>>,
     /// Queue names reported by `queue.list`; never derived from the downloads.
     queues: RefCell<Vec<String>>,
     /// Real size of the download table while the snapshot is capped.
@@ -177,6 +183,10 @@ enum Pending {
     Resume(String),
     Cancel(String),
     Delete(String),
+    /// `download.keep`: the partial file becomes the final file.
+    Keep(String),
+    /// `package.assign` from the detail page.
+    Assign(String),
     /// `download.clean_completed`: only `completed` rows, never a file.
     CleanCompleted,
     /// `download.delete_many`: one result per task of the batch.
@@ -237,7 +247,12 @@ struct DetailPage {
     resume: gtk::Button,
     cancel: gtk::Button,
     delete: gtk::Button,
+    keep: gtk::Button,
     open_folder: gtk::Button,
+    /// Package membership editor (Fase 3): position 0 is "no package".
+    package_dropdown: gtk::DropDown,
+    /// Package id per dropdown position, parallel to the dropdown model.
+    package_ids: Vec<Option<String>>,
 }
 
 impl SegmentaWindow {
@@ -323,6 +338,9 @@ impl SegmentaWindow {
             filter: Cell::new(Filter::All),
             query: RefCell::new(String::new()),
             queue: RefCell::new(None),
+            package: RefCell::new(None),
+            rebuilding_packages: Cell::new(false),
+            package_dialog: RefCell::new(None),
             queues: RefCell::new(Vec::new()),
             snapshot_total: Cell::new(None),
             snapshot_total_exact: Cell::new(false),
@@ -607,11 +625,36 @@ impl SegmentaWindow {
         self.0.refresh_packages();
     }
 
-    /// Select one package row by index, the way a click does.
+    /// Select one package by its index in the daemon's order, the way a click does.
+    /// Row 0 of the list is "all packages", so the visual row is the index plus one.
     pub fn select_package(&self, index: i32) {
         self.0
             .packages_list
-            .select_row(self.0.packages_list.row_at_index(index).as_ref());
+            .select_row(self.0.packages_list.row_at_index(index + 1).as_ref());
+    }
+
+    /// Names of the paired remote devices, while the dialog is open (Fase 3).
+    pub fn remote_device_names(&self) -> Vec<String> {
+        self.0
+            .remote_dialog
+            .borrow()
+            .as_ref()
+            .map(|dialog| {
+                dialog
+                    .devices
+                    .borrow()
+                    .iter()
+                    .map(|device| device.name.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Revoke one paired device by its index in the dialog's list (Fase 3).
+    pub fn click_remote_device_revoke(&self, index: usize) {
+        if let Some(dialog) = self.0.remote_dialog.borrow().as_ref() {
+            crate::remote_dialog::revoke_device(dialog, &self.0.client, index);
+        }
     }
 
     /// Run a collective action on the selected package.
@@ -792,7 +835,7 @@ impl SegmentaWindow {
                     token_row.set_text(&secret);
                     token_row.set_visible(true);
                     warning.set_visible(true);
-                    status.set_label("Emparejado. Guardá el token antes de cerrar.");
+                    status.set_label("Emparejado. Guarda el token antes de cerrar.");
                     *pairing.borrow_mut() = Some(url);
                     *token.borrow_mut() = Some(secret);
                     return gtk::glib::ControlFlow::Break;
@@ -823,7 +866,52 @@ impl SegmentaWindow {
             revoke_status.set_label("Control remoto apagado.");
         });
 
+        let pair_code = dialog.pair_code.clone();
+        let code_client = Arc::clone(&self.0.client);
+        let code_pairing = Rc::clone(&dialog.pairing);
+        let code_token = Rc::clone(&dialog.token);
+        let code_url = dialog.url_row.clone();
+        let code_token_row = dialog.token_row.clone();
+        let code_warning = dialog.warning.clone();
+        let code_status = dialog.status.clone();
+        pair_code.connect_clicked(move |_| {
+            // Per-device pairing (Fase 3): `remote.pair.code` mints a short code
+            // the device redeems, instead of sharing the legacy session token.
+            let code_bus = RequestBus::new();
+            code_bus.spawn(
+                &code_client,
+                "remote.pair.code",
+                json!({ "name": "Segmenta" }),
+            );
+            let code_pairing = Rc::clone(&code_pairing);
+            let code_token = Rc::clone(&code_token);
+            let code_url = code_url.clone();
+            let code_token_row = code_token_row.clone();
+            let code_warning = code_warning.clone();
+            let code_status = code_status.clone();
+            gtk::glib::timeout_add_local(std::time::Duration::from_millis(120), move || {
+                if let Some((_, Ok(value))) = code_bus.take().into_iter().next() {
+                    let code = value["code"].as_str().unwrap_or_default().to_string();
+                    let url = value["pairing_url"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string();
+                    code_url.set_text(&url);
+                    code_url.set_visible(true);
+                    code_token_row.set_text(&code);
+                    code_token_row.set_visible(true);
+                    code_warning.set_visible(true);
+                    code_status.set_label("Código de emparejamiento listo: válido por 10 minutos.");
+                    *code_pairing.borrow_mut() = Some(url);
+                    *code_token.borrow_mut() = Some(code);
+                    return gtk::glib::ControlFlow::Break;
+                }
+                gtk::glib::ControlFlow::Continue
+            });
+        });
+
         crate::remote_dialog::refresh(&dialog, &self.0.client);
+        crate::remote_dialog::refresh_devices(&dialog, &self.0.client);
         dialog.window.present();
         *self.0.remote_dialog.borrow_mut() = Some(dialog);
     }
@@ -888,6 +976,13 @@ impl SegmentaWindow {
     pub fn click_remote_pair(&self) {
         if let Some(dialog) = self.0.remote_dialog.borrow().as_ref() {
             dialog.pair.emit_clicked();
+        }
+    }
+
+    /// Press the pair-code button, the way a mouse click does (Fase 3).
+    pub fn click_remote_pair_code(&self) {
+        if let Some(dialog) = self.0.remote_dialog.borrow().as_ref() {
+            dialog.pair_code.emit_clicked();
         }
     }
 
@@ -1005,6 +1100,9 @@ impl SegmentaWindow {
         }
         if item.status.can_delete() {
             actions.push("delete".to_string());
+        }
+        if item.status.can_keep() {
+            actions.push("keep".to_string());
         }
         // A quarantined file is no longer in the downloads folder: offering to open it
         // there would point at something the daemon already moved away.
@@ -1407,10 +1505,23 @@ impl Inner {
     }
 
     /// Replace the package rows and keep the list consistent.
+    ///
+    /// Row 0 is always "all packages" (it clears the Fase 3 filter); the daemon's
+    /// packages follow in their own order, so a package index in the public test
+    /// surface is a row index minus one.
     fn fill_packages(&self, rows: Vec<crate::model::PackageRow>) {
+        self.rebuilding_packages.set(true);
         while let Some(child) = self.packages_list.row_at_index(0) {
             self.packages_list.remove(&child);
         }
+        let all_row = gtk::ListBoxRow::new();
+        let all_line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let all_name = gtk::Label::new(Some(tr(locale(), Msg::AllPackages)));
+        all_name.set_xalign(0.0);
+        all_name.set_hexpand(true);
+        all_line.append(&all_name);
+        all_row.set_child(Some(&all_line));
+        self.packages_list.append(&all_row);
         for package in &rows {
             let row = gtk::ListBoxRow::new();
             let line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
@@ -1426,20 +1537,132 @@ impl Inner {
             row.set_child(Some(&line));
             self.packages_list.append(&row);
         }
+        // Keep the filter (and its row) when the package still exists; a package
+        // that disappeared takes its filter with it instead of hiding everything.
+        let selected = match self.package.borrow().clone() {
+            Some(id) => rows
+                .iter()
+                .position(|package| package.package_id == id)
+                .map(|index| index as i32 + 1),
+            None => Some(0),
+        };
+        match selected {
+            Some(index) => {
+                self.packages_list
+                    .select_row(self.packages_list.row_at_index(index).as_ref());
+            }
+            None => {
+                *self.package.borrow_mut() = None;
+                self.packages_list
+                    .select_row(self.packages_list.row_at_index(0).as_ref());
+            }
+        }
         *self.packages.borrow_mut() = rows;
+        self.rebuilding_packages.set(false);
     }
 
-    /// Run `pause`, `resume` or `delete` on the selected package.
+    /// The package behind the selected sidebar row, if the row is a package.
+    fn selected_package(&self) -> Option<crate::model::PackageRow> {
+        let index = self
+            .packages_list
+            .selected_row()
+            .map(|row| row.index())
+            .unwrap_or(-1);
+        if index < 1 {
+            return None;
+        }
+        self.packages.borrow().get((index - 1) as usize).cloned()
+    }
+
+    /// Ask for a package name and create the package (no id) or rename the given
+    /// one with the answer, reloading the section when the daemon answers (Fase 3).
+    fn prompt_package_name(
+        self: &Rc<Self>,
+        title: &str,
+        initial: &str,
+        package_id: Option<String>,
+    ) {
+        let dialog = adw::Dialog::builder()
+            .title(title)
+            .content_width(420)
+            .follows_content_size(true)
+            .build();
+        let header = adw::HeaderBar::new();
+        let cancel_button = gtk::Button::with_label(tr(locale(), Msg::Cancel));
+        header.pack_start(&cancel_button);
+        let save_button = gtk::Button::with_label(tr(locale(), Msg::SaveAction));
+        save_button.add_css_class("suggested-action");
+        header.pack_end(&save_button);
+        let group = adw::PreferencesGroup::new();
+        let name_row = adw::EntryRow::builder()
+            .title(tr(locale(), Msg::PackageName))
+            .text(initial)
+            .show_apply_button(false)
+            .build();
+        group.add(&name_row);
+        let page = adw::PreferencesPage::new();
+        page.add(&group);
+        let toolbar = adw::ToolbarView::new();
+        toolbar.add_top_bar(&header);
+        toolbar.set_content(Some(&page));
+        dialog.set_child(Some(&toolbar));
+
+        let close_dialog = dialog.clone();
+        cancel_button.connect_clicked(move |_| {
+            close_dialog.close();
+        });
+        let enter_save = save_button.clone();
+        name_row.connect_entry_activated(move |_| enter_save.emit_clicked());
+
+        let handle = Rc::downgrade(self);
+        let save_dialog = dialog.clone();
+        save_button.connect_clicked(move |_| {
+            let Some(inner) = handle.upgrade() else {
+                return;
+            };
+            let name = name_row.text().trim().to_string();
+            save_dialog.close();
+            if name.is_empty() {
+                return;
+            }
+            let (method, params) = match &package_id {
+                Some(id) => ("package.rename", json!({ "package_id": id, "name": name })),
+                None => ("package.create", json!({ "name": name })),
+            };
+            let bus = crate::client::RequestBus::new();
+            bus.spawn(&inner.client, method, params);
+            let poll = Rc::downgrade(&inner);
+            gtk::glib::timeout_add_local(std::time::Duration::from_millis(120), move || {
+                let Some(inner) = poll.upgrade() else {
+                    return gtk::glib::ControlFlow::Break;
+                };
+                if let Some((_, result)) = bus.take().into_iter().next() {
+                    match result {
+                        Ok(_) => inner.refresh_packages(),
+                        Err(err) => inner.toast(&err.ui_message()),
+                    }
+                    return gtk::glib::ControlFlow::Break;
+                }
+                gtk::glib::ControlFlow::Continue
+            });
+        });
+
+        *self.package_dialog.borrow_mut() = Some(dialog.clone());
+        dialog.present(Some(&self.window));
+    }
+
+    /// Run `pause`, `resume`, `cancel` or `delete` on the selected package.
     fn run_package_action(&self, action: &str) {
         let index = self
             .packages_list
             .selected_row()
             .map(|row| row.index())
             .unwrap_or(-1);
-        if index < 0 {
+        // Row 0 is "all packages": there is no package to act on.
+        if index < 1 {
             return;
         }
-        let Some(package) = self.packages.borrow().get(index as usize).cloned() else {
+        let Some(package) = self.packages.borrow().get((index - 1) as usize).cloned() else {
             return;
         };
         let method = format!("package.{action}");
@@ -1717,7 +1940,7 @@ impl Inner {
         self.queue_group.append(&self.queue_list);
         container.append(&self.queue_group);
 
-        let packages_title = gtk::Label::new(Some("Paquetes"));
+        let packages_title = gtk::Label::new(Some(tr(locale(), Msg::Packages)));
         packages_title.set_xalign(0.0);
         packages_title.add_css_class("dim-label");
         packages_title.add_css_class("caption-heading");
@@ -1729,9 +1952,10 @@ impl Inner {
 
         let packages_actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         for (label, action) in [
-            ("Pausar", "pause"),
-            ("Reanudar", "resume"),
-            ("Eliminar", "delete"),
+            (tr(locale(), Msg::Pause), "pause"),
+            (tr(locale(), Msg::Resume), "resume"),
+            (tr(locale(), Msg::Cancel), "cancel"),
+            (tr(locale(), Msg::Delete), "delete"),
         ] {
             let button = gtk::Button::with_label(label);
             button.add_css_class("flat");
@@ -1745,6 +1969,62 @@ impl Inner {
             packages_actions.append(&button);
         }
         container.append(&packages_actions);
+
+        // Create and rename ask for a name first; the collective actions above act
+        // on the selected package directly (Fase 3).
+        let packages_edit = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let create_button = gtk::Button::with_label(tr(locale(), Msg::PackageNew));
+        create_button.add_css_class("flat");
+        create_button.set_hexpand(true);
+        let create_handle = Rc::downgrade(self);
+        create_button.connect_clicked(move |_| {
+            if let Some(inner) = create_handle.upgrade() {
+                let title = tr(locale(), Msg::PackageNew).to_string();
+                inner.prompt_package_name(&title, "", None);
+            }
+        });
+        packages_edit.append(&create_button);
+        let rename_button = gtk::Button::with_label(tr(locale(), Msg::PackageRename));
+        rename_button.add_css_class("flat");
+        rename_button.set_hexpand(true);
+        let rename_handle = Rc::downgrade(self);
+        rename_button.connect_clicked(move |_| {
+            if let Some(inner) = rename_handle.upgrade() {
+                if let Some(package) = inner.selected_package() {
+                    let title = tr(locale(), Msg::PackageRename).to_string();
+                    inner.prompt_package_name(&title, &package.name, Some(package.package_id));
+                }
+            }
+        });
+        packages_edit.append(&rename_button);
+        container.append(&packages_edit);
+
+        // Selecting a package filters the download list by it; the first row
+        // ("all packages") clears the filter (Fase 3).
+        let packages_handle = Rc::downgrade(self);
+        self.packages_list.connect_row_selected(move |_, row| {
+            let Some(inner) = packages_handle.upgrade() else {
+                return;
+            };
+            if inner.rebuilding_packages.get() {
+                return;
+            }
+            let Some(row) = row else {
+                return;
+            };
+            let index = row.index();
+            let filter = if index < 1 {
+                None
+            } else {
+                inner
+                    .packages
+                    .borrow()
+                    .get((index - 1) as usize)
+                    .map(|package| package.package_id.clone())
+            };
+            *inner.package.borrow_mut() = filter;
+            inner.refill();
+        });
 
         let queue_handle = Rc::downgrade(self);
         self.queue_list.connect_row_selected(move |_, row| {
@@ -2367,6 +2647,21 @@ impl Inner {
                 }
                 Err(err) => self.toast(&err.ui_message()),
             },
+            Pending::Keep(task_id) | Pending::Assign(task_id) => match result {
+                Ok(_) => {
+                    if self
+                        .detail
+                        .borrow()
+                        .as_ref()
+                        .map(|detail| detail.task_id == task_id)
+                        .unwrap_or(false)
+                    {
+                        self.update_detail();
+                    }
+                    self.reload_all();
+                }
+                Err(err) => self.toast(&err.ui_message()),
+            },
             Pending::CleanCompleted => match result {
                 Ok(value) => match serde_json::from_value::<CleanCompletedReport>(value) {
                     Ok(report) => {
@@ -2721,6 +3016,7 @@ impl Inner {
         let filter = self.filter.get();
         let query = self.query.borrow().clone();
         let queue = self.queue_filter();
+        let package = self.package.borrow().clone();
         let visible: Vec<DownloadItem> = self
             .store
             .borrow()
@@ -2728,6 +3024,10 @@ impl Inner {
             .into_iter()
             .filter(|item| match &queue {
                 Some(name) => &item.queue_name == name,
+                None => true,
+            })
+            .filter(|item| match &package {
+                Some(id) => item.package_id.as_deref() == Some(id.as_str()),
                 None => true,
             })
             .collect();
@@ -2767,7 +3067,15 @@ impl Inner {
             // The snapshot has rows but the current filter hides them.
             ViewState::Empty
         };
-        self.empty_page.set_title(filter.empty_title());
+        // A package filter that hides everything names the package, not the status
+        // filter: the downloads exist, they are just not in this package.
+        let title = if package.is_some() && visible.is_empty() && self.last_error.borrow().is_none()
+        {
+            tr(locale(), Msg::PackageFilterEmpty)
+        } else {
+            filter.empty_title()
+        };
+        self.empty_page.set_title(title);
         match state {
             ViewState::Empty => self.stack.set_visible_child_name("empty"),
             ViewState::Ready => self.stack.set_visible_child_name("list"),
@@ -2973,6 +3281,39 @@ impl Inner {
         meta_row.append(&eta);
         meta_row.append(&size);
 
+        // Package membership (Fase 3): `package.assign` had no control anywhere,
+        // and the detail page is where one download is managed.
+        let package_ids: Vec<Option<String>> = std::iter::once(None)
+            .chain(
+                self.packages
+                    .borrow()
+                    .iter()
+                    .map(|package| Some(package.package_id.clone())),
+            )
+            .collect();
+        let package_names: Vec<String> = std::iter::once("Sin paquete".to_string())
+            .chain(
+                self.packages
+                    .borrow()
+                    .iter()
+                    .map(|package| package.name.clone()),
+            )
+            .collect();
+        let package_model =
+            gtk::StringList::new(&package_names.iter().map(String::as_str).collect::<Vec<_>>());
+        let package_dropdown = gtk::DropDown::new(Some(package_model), None::<gtk::Expression>);
+        let current_package = package_ids
+            .iter()
+            .position(|id| *id == item.package_id)
+            .unwrap_or(0);
+        package_dropdown.set_selected(current_package as u32);
+        let package_caption = gtk::Label::new(Some(tr(locale(), Msg::PackageSingular)));
+        package_caption.add_css_class("dim-label");
+        let package_row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        package_row.append(&package_caption);
+        package_row.append(&package_dropdown);
+        package_row.set_visible(package_ids.len() > 1 || item.package_id.is_some());
+
         let segments = SegmentaSegmentView::default();
         segments.set_size_request(-1, 14);
         segments.set_segments(&item.segments, item.total_bytes.unwrap_or(0));
@@ -2998,11 +3339,12 @@ impl Inner {
         cancel.add_css_class("destructive-action");
         let delete = gtk::Button::with_label("Eliminar");
         delete.add_css_class("destructive-action");
+        let keep = gtk::Button::with_label(tr(locale(), Msg::KeepPartial));
         let open_folder = gtk::Button::with_label("Abrir carpeta");
 
         let actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         actions.set_margin_top(6);
-        for button in [&pause, &resume, &cancel, &delete, &open_folder] {
+        for button in [&pause, &resume, &cancel, &delete, &keep, &open_folder] {
             actions.append(button);
         }
 
@@ -3012,6 +3354,7 @@ impl Inner {
         body.append(&state);
         body.append(&progress_row);
         body.append(&meta_row);
+        body.append(&package_row);
         body.append(&segments);
         body.append(&segment_label);
         body.append(&error);
@@ -3050,7 +3393,10 @@ impl Inner {
             resume,
             cancel,
             delete,
+            keep,
             open_folder,
+            package_dropdown,
+            package_ids,
         };
 
         let handle = Rc::downgrade(self);
@@ -3128,6 +3474,47 @@ impl Inner {
                 }),
             );
         });
+
+        let button_handle = handle.clone();
+        let button_task = task_id.clone();
+        detail.keep.connect_clicked(move |_| {
+            if let Some(inner) = button_handle.upgrade() {
+                inner.request(
+                    "download.keep",
+                    json!({ "task_id": button_task }),
+                    Pending::Keep(button_task.clone()),
+                );
+            }
+        });
+
+        let button_handle = handle.clone();
+        let button_task = task_id.clone();
+        let assign_ids = detail.package_ids.clone();
+        detail
+            .package_dropdown
+            .connect_selected_notify(move |dropdown| {
+                let Some(inner) = button_handle.upgrade() else {
+                    return;
+                };
+                let Some(Some(package_id)) = assign_ids.get(dropdown.selected() as usize) else {
+                    return;
+                };
+                // The periodic refresh also moves the dropdown; only a real change
+                // by the user is a request.
+                let current = inner
+                    .store
+                    .borrow()
+                    .get(&button_task)
+                    .and_then(|item| item.package_id.clone());
+                if current.as_deref() == Some(package_id.as_str()) {
+                    return;
+                }
+                inner.request(
+                    "package.assign",
+                    json!({ "package_id": package_id, "task_id": button_task }),
+                    Pending::Assign(button_task.clone()),
+                );
+            });
 
         let button_handle = handle.clone();
         let button_task = task_id.clone();
@@ -3773,7 +4160,15 @@ fn update_detail_widgets(detail: &DetailPage, item: &DownloadItem) {
     detail.resume.set_visible(item.status.can_resume());
     detail.cancel.set_visible(item.status.can_cancel());
     detail.delete.set_visible(item.status.can_delete());
+    detail.keep.set_visible(item.status.can_keep());
     detail.open_folder.set_visible(!item.final_path.is_empty());
+    if let Some(position) = detail
+        .package_ids
+        .iter()
+        .position(|id| *id == item.package_id)
+    {
+        detail.package_dropdown.set_selected(position as u32);
+    }
 }
 
 /// CSS marker of a progress bar whose real size the daemon does not know yet: HLS/DASH

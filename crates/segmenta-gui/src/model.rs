@@ -112,6 +112,15 @@ impl DownloadStatus {
         )
     }
 
+    /// A stopped task whose partial file can be kept as the final file:
+    /// `download.keep` in the daemon accepts exactly these states (Fase 3).
+    pub fn can_keep(&self) -> bool {
+        matches!(
+            self,
+            DownloadStatus::Paused | DownloadStatus::Failed | DownloadStatus::Pending
+        )
+    }
+
     /// A finished task whose database row can be deleted.
     pub fn can_delete(&self) -> bool {
         matches!(
@@ -207,6 +216,9 @@ pub struct DownloadItem {
     pub supports_ranges: bool,
     #[serde(default)]
     pub queue_name: String,
+    /// Package the task belongs to, when it is in one (Fase 3: filter by package).
+    #[serde(default)]
+    pub package_id: Option<String>,
     #[serde(default)]
     pub created_at: Option<String>,
     #[serde(default)]
