@@ -35,8 +35,6 @@
   "permissions": [
     "nativeMessaging",
     "storage",
-    "scripting",
-    "activeTab",
     "downloads",
     "contextMenus",
     "notifications",
