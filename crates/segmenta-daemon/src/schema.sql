@@ -140,7 +140,9 @@ CREATE TABLE IF NOT EXISTS rss_feeds (
     filter_regex TEXT,
     destination TEXT NOT NULL,
     check_interval_mins INTEGER NOT NULL DEFAULT 60,
-    last_checked_at INTEGER
+    last_checked_at INTEGER,
+    last_error TEXT,
+    last_error_at INTEGER
 );
 
 -- GUIDs ya importados por feed: la deduplicación sobrevive a cualquier reinicio (v8).

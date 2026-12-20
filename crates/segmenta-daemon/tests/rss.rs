@@ -249,4 +249,10 @@ fn a_failing_feed_is_reported_instead_of_looking_empty() {
     assert_eq!(result["failed"], 1, "{result}");
     assert_eq!(result["added"], 0, "{result}");
     assert_eq!(result["error"], "ERR_RSS_UNREACHABLE", "{result}");
+
+    // The failure is also persisted on the feed itself (Fase 3), so the GUI can
+    // show it next to the feed long after this one check answer is gone.
+    let feeds = daemon.call("rss.feed.list", json!({}));
+    assert_eq!(feeds[0]["last_error"], "ERR_RSS_UNREACHABLE", "{feeds}");
+    assert!(feeds[0]["last_error_at"].as_i64().is_some(), "{feeds}");
 }

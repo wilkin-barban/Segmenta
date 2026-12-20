@@ -227,3 +227,27 @@ fn deleting_a_package_keeps_its_downloads_and_unknown_ids_are_typed_errors() {
     let empty = daemon.try_call("package.create", json!({"name": "   "}));
     assert_eq!(empty["error"]["code"], -32602);
 }
+
+#[test]
+fn download_rows_report_their_package_so_clients_can_filter() {
+    let daemon = Daemon::start();
+    daemon.call(
+        "settings.update",
+        json!({ "download_dir": daemon.dir.path().join("dl").display().to_string() }),
+    );
+    seed(daemon.dir.path(), "inside", "completed");
+    seed(daemon.dir.path(), "outside", "completed");
+    let package_id = package_of(&daemon, "Filtered", &["inside"]);
+
+    let rows = daemon.call("download.list", json!({}));
+    let by_id: std::collections::HashMap<&str, &Value> = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| (row["task_id"].as_str().unwrap(), row))
+        .collect();
+    assert_eq!(by_id["inside"]["package_id"], package_id);
+    assert_eq!(by_id["outside"]["package_id"], Value::Null);
+    let status = daemon.call("download.status", json!({ "task_id": "inside" }));
+    assert_eq!(status["package_id"], package_id);
+}
