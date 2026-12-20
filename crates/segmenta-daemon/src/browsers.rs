@@ -129,11 +129,13 @@ pub fn detect_with(path_env: &str, manifest_root: &Path, probe_version: bool) ->
             // Snap and Flatpak wrappers cannot launch the native host from outside
             // their sandbox; report that instead of offering a broken install.
             let unsupported = executable.as_ref().and_then(|path| {
-                let path = path.to_string_lossy();
-                if path.contains("/snap/") || path.contains("/snap/bin/") {
+                let text = path.to_string_lossy();
+                if text.contains("/snap/") || text.contains("/snap/bin/") {
                     Some("snap")
-                } else if path.contains("/flatpak/") || path.contains("/var/lib/flatpak/") {
+                } else if text.contains("/flatpak/") || text.contains("/var/lib/flatpak/") {
                     Some("flatpak")
+                } else if snap_shim(path) {
+                    Some("snap")
                 } else {
                     None
                 }
@@ -158,6 +160,24 @@ pub fn detect_with(path_env: &str, manifest_root: &Path, probe_version: bool) ->
             }
         })
         .collect()
+}
+
+/// Ubuntu ships its Snap browsers behind a small shell shim at the usual
+/// command path (`/usr/bin/firefox` only forwards to `/snap/bin/firefox`), so
+/// the path check in `detect_with` never sees the sandbox. A real browser
+/// binary is never a tiny script naming the snap launcher, so the shim is
+/// recognised by its content.
+fn snap_shim(executable: &Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(executable) else {
+        return false;
+    };
+    if !metadata.is_file() || metadata.len() > 8192 {
+        return false;
+    }
+    let Ok(text) = std::fs::read_to_string(executable) else {
+        return false;
+    };
+    text.contains("/snap/bin/")
 }
 
 /// Detect against the running system.
@@ -817,6 +837,33 @@ mod tests {
 
     fn fake_dir() -> tempfile::TempDir {
         tempfile::tempdir().unwrap()
+    }
+
+    #[test]
+    fn detection_marks_ubuntu_snap_shims_as_unsupported() {
+        // /usr/bin/firefox on an Ubuntu snap install is a shell shim that
+        // forwards to /snap/bin/firefox: the path alone looks like a normal
+        // browser, but the browser behind it cannot spawn the native host,
+        // and its per-user manifest directory is the snap one, not ~/.mozilla.
+        let dir = fake_dir();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let firefox = bin.join("firefox");
+        std::fs::write(
+            &firefox,
+            "#!/bin/sh\nif ! [ -x /snap/bin/firefox ]; then exit 1; fi\nexec /snap/bin/firefox \"$@\"\n",
+        )
+        .unwrap();
+        let mut permissions = std::fs::metadata(&firefox).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
+        std::fs::set_permissions(&firefox, permissions).unwrap();
+
+        let path_env = bin.display().to_string();
+        let browsers = detect_with(&path_env, &dir.path().join("manifests"), false);
+        let firefox = browsers.iter().find(|b| b.id == "firefox").unwrap();
+        assert!(firefox.command.is_some());
+        assert_eq!(firefox.unsupported, Some("snap"));
+        assert!(install_user_manifest(firefox, &dir.path().join("home")).is_err());
     }
 
     #[test]

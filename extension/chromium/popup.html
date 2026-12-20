@@ -6,7 +6,7 @@
     <title>Segmenta</title>
     <style>
       :root {
-        color-scheme: dark;
+        color-scheme: light dark;
         font: 13px/1.45 system-ui, -apple-system, 'Segoe UI', sans-serif;
       }
       body {
@@ -116,6 +116,48 @@
       .downloads button {
         padding: 3px 7px;
         font-size: 11px;
+      }
+      /* The popup follows the browser color scheme like the app follows the
+         system theme: the dark palette above is the default, this is the
+         light counterpart of the same tokens. */
+      @media (prefers-color-scheme: light) {
+        body {
+          background: #f6f6f6;
+          color: #1d1d20;
+        }
+        label {
+          color: #5a5a64;
+        }
+        input[type='url'] {
+          border-color: #b8b8c0;
+          background: #ffffff;
+          color: #1d1d20;
+        }
+        .modes label {
+          color: #1d1d20;
+        }
+        button:disabled {
+          background: #d8d8de;
+          color: #6a6a74;
+        }
+        .status.error {
+          color: #b00030;
+        }
+        .status.ok {
+          color: #137333;
+        }
+        .downloads {
+          border-top-color: #d8d8de;
+        }
+        .downloads h2 {
+          color: #5a5a64;
+        }
+        .downloads li {
+          border-bottom-color: #e4e4ea;
+        }
+        .downloads .meta {
+          color: #6a6a74;
+        }
       }
     </style>
   </head>

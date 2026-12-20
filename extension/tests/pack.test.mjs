@@ -66,13 +66,11 @@ export default function suite({ test }) {
       // `alarms` is the only timer that survives a suspended MV3 worker, so the
       // capture watchdog cannot be built without it.
       assert.deepEqual(manifest.permissions.slice().sort(), [
-        'activeTab',
         'alarms',
         'contextMenus',
         'downloads',
         'nativeMessaging',
         'notifications',
-        'scripting',
         'storage',
       ]);
     });

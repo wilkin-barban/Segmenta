@@ -22,14 +22,15 @@ export default function suite({ test }) {
     assert.equal(typeof manifest.description, 'string');
     assert.equal(typeof manifest.key, 'string');
     assert.equal(manifest.key.length > 100, true);
+    // The audited minimal set (Fase 2): every entry is exercised by the code.
+    // `scripting` and `activeTab` were declared but never used — content
+    // scripts are static and nothing reads the active tab — so they are gone.
     assert.deepEqual(manifest.permissions.slice().sort(), [
-      'activeTab',
       'alarms',
       'contextMenus',
       'downloads',
       'nativeMessaging',
       'notifications',
-      'scripting',
       'storage',
     ]);
     // The short host is the same site: copy-link and share produce `youtu.be/<id>`.

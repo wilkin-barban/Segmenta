@@ -53,6 +53,28 @@
     return percent + '%';
   }
 
+  /**
+   * Why the recent list could not be loaded, in words the user can act on. A
+   * daemon that is not running is not an empty list: saying "no downloads yet"
+   * would send the user to the wrong fix.
+   */
+  function listErrorText(reply) {
+    const code = reply && reply.error && typeof reply.error.code === 'string' ? reply.error.code : '';
+    if (code === 'ERR_DAEMON_UNAVAILABLE') {
+      return t('errorDaemonUnavailable');
+    }
+    if (code === 'ERR_HOST_UNAVAILABLE' || code === 'ERR_HOST_TIMEOUT') {
+      return t('errorHostUnavailable');
+    }
+    return t('downloadsError');
+  }
+
+  function listNote(text) {
+    const item = global.document.createElement('li');
+    item.textContent = text;
+    return item;
+  }
+
   async function refreshDownloads() {
     const list = byId('downloads-list');
     if (!list) {
@@ -65,14 +87,16 @@
     try {
       reply = await API.sendMessage({ type: 'segmenta.list', filter: 'all', limit: 10 });
     } catch (err) {
-      const item = global.document.createElement('li');
-      item.textContent = t('downloadsError');
-      list.appendChild(item);
+      list.appendChild(listNote(t('downloadsError')));
       return;
     }
-    const tasks = reply && reply.ok === true && Array.isArray(reply.result)
-      ? reply.result
-      : [];
+    if (!reply || reply.ok !== true) {
+      list.appendChild(listNote(listErrorText(reply)));
+      return;
+    }
+    // The background answers host calls as {ok:true, data}: the task list
+    // lives in `data`, like every other consumer of the same surface reads.
+    const tasks = Array.isArray(reply.data) ? reply.data : [];
     if (tasks.length === 0) {
       const item = global.document.createElement('li');
       item.textContent = t('downloadsEmpty');
