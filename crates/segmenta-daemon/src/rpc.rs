@@ -307,6 +307,9 @@ pub struct AddDownloadParams {
     /// Higher runs first.
     #[serde(default)]
     pub priority: i64,
+    /// Skip the automatic Debrid resolution the daemon applies to hoster links.
+    #[serde(default)]
+    pub direct: bool,
     /// Moment when the task is scheduled to start (ISO-8601 with tz or HH:MM).
     #[serde(default)]
     pub scheduled_at: Option<String>,

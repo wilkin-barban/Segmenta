@@ -632,18 +632,30 @@ impl Manager {
     }
 
     /// `download.add`
-    fn add_download(&self, params: AddDownloadParams) -> Result<Value, RpcError> {
+    async fn add_download(&self, params: AddDownloadParams) -> Result<Value, RpcError> {
         // Kill switch first: without a usable interface nothing is dialed at all.
         vpn_guard(&self.settings())?;
-        let url = url::Url::parse(&params.url)
+        let parsed_url = url::Url::parse(&params.url)
             .map_err(|err| RpcError::invalid_params(format!("invalid url: {err}")))?;
-        if !matches!(url.scheme(), "http" | "https") {
+        if !matches!(parsed_url.scheme(), "http" | "https") {
             return Err(RpcError::new(
                 1004,
                 "ERR_INVALID_URL",
                 "only http and https URLs are accepted",
             ));
         }
+        // Automatic Debrid resolution, in the daemon, from this single point: every
+        // client (GUI, CLI, extension, MCP, RSS, Click'n'Load) adds through here, so
+        // every client unlocks hoster links the same way. It is transparent like the
+        // GUI seam it replaces: no account, an unresolvable hoster or a provider
+        // failure all keep the original link. `direct: true` skips the step entirely.
+        let effective = if params.direct {
+            params.url.clone()
+        } else {
+            self.debrid_auto_resolve(&params.url).await
+        };
+        let url = url::Url::parse(&effective)
+            .map_err(|err| RpcError::invalid_params(format!("invalid url: {err}")))?;
         let settings = self.settings();
         let connections = params
             .connections
@@ -1667,8 +1679,9 @@ impl Manager {
                 queue_name: "main".to_string(),
                 priority: 0,
                 scheduled_at: None,
+                direct: false,
             };
-            match self.add_download(params) {
+            match self.add_download(params).await {
                 Ok(_) => {
                     let _ = self.store.mark_rss_seen(&feed.id, item.dedup_key());
                     added += 1;
@@ -2043,6 +2056,39 @@ impl Manager {
     /// The provider is asked only when it is configured and has a token; every failure is
     /// translated to a stable code and a fixed sentence, so neither the token nor the
     /// provider payload can reach the caller or the task record.
+    /// The link `download.add` should use: the provider's direct link when an
+    /// enabled account resolves the original, and the original link otherwise.
+    ///
+    /// Transparent by design, mirroring the GUI seam that used to be the only
+    /// automatic path: nothing configured, a hoster the providers cannot unlock
+    /// or a provider error all return the link untouched, so an add never fails
+    /// because Debrid could not help. A resolved link that is not `https` is
+    /// refused for the same reason the GUI refused it.
+    async fn debrid_auto_resolve(&self, link: &str) -> String {
+        let has_candidates = self
+            .debrid_candidates()
+            .map(|candidates| !candidates.is_empty())
+            .unwrap_or(false);
+        if !has_candidates {
+            return link.to_string();
+        }
+        match self.debrid_resolve(link, false).await {
+            Ok(value) => value
+                .get("link")
+                .and_then(Value::as_str)
+                .filter(|resolved| resolved.starts_with("https://"))
+                .map(str::to_string)
+                .unwrap_or_else(|| link.to_string()),
+            Err(err) => {
+                tracing::warn!(
+                    code = err.code,
+                    "automatic debrid resolution failed; adding the original link"
+                );
+                link.to_string()
+            }
+        }
+    }
+
     /// Resolve `link` with the best account that can do it.
     ///
     /// The accounts are tried in priority order and the next one covers a provider that is
@@ -2151,7 +2197,7 @@ impl Manager {
     /// grouped under a fresh package. Nothing here decides to download: the queue does,
     /// and a link the daemon refuses (wrong scheme, bad destination) is counted as
     /// skipped instead of aborting the import.
-    pub fn import_cnl2(&self, import: crate::cnl2::Import) -> Result<usize, String> {
+    pub async fn import_cnl2(&self, import: crate::cnl2::Import) -> Result<usize, String> {
         let name = import
             .source
             .clone()
@@ -2175,8 +2221,9 @@ impl Manager {
                 queue_name: "main".to_string(),
                 priority: 0,
                 scheduled_at: None,
+                direct: false,
             };
-            match self.add_download(params) {
+            match self.add_download(params).await {
                 Ok(value) => {
                     if let Some(task_id) = value.get("task_id").and_then(Value::as_str) {
                         let _ = self.store.assign_package(&package_id, task_id);
@@ -4972,7 +5019,7 @@ impl RpcHandler for Manager {
                 "download.add" => {
                     let parsed: AddDownloadParams = serde_json::from_value(parse(params)?)
                         .map_err(|err| RpcError::invalid_params(err.to_string()))?;
-                    self.add_download(parsed)
+                    self.add_download(parsed).await
                 }
                 "download.list" => {
                     let parsed: ListParams = serde_json::from_value(parse(params)?)

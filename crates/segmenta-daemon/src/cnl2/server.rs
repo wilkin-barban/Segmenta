@@ -105,7 +105,7 @@ async fn handle_connection(
         _ => return respond(stream, Refusal::BadRequest("unknown path")).await,
     };
     match imported {
-        Ok(import) => match manager.import_cnl2(import) {
+        Ok(import) => match manager.import_cnl2(import).await {
             Ok(added) => {
                 let body = format!("success\r\n{added}\r\n");
                 stream
