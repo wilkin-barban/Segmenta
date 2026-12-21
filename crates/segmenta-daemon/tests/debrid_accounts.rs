@@ -259,3 +259,103 @@ async fn without_accounts_the_legacy_provider_alias_still_works() {
     .unwrap();
     assert_eq!(resolved["link"], "https://cdn.example/legacy.zip");
 }
+
+#[tokio::test]
+async fn download_add_resolves_a_hoster_link_without_being_asked() {
+    let mock = Mock::new(&[(
+        "api.real-debrid.com",
+        200,
+        r#"{"download":"https://cdn.example/f.zip"}"#,
+    )]);
+    let h = harness(Arc::clone(&mock));
+    call(
+        &h.manager,
+        "debrid.account.add",
+        json!({ "provider": "realdebrid", "token": "t1", "id": "a" }),
+    )
+    .await
+    .unwrap();
+    let added = call(
+        &h.manager,
+        "download.add",
+        json!({
+            "url": "https://hoster.example/f.zip",
+            "destination_dir": h._dir.path().to_string_lossy(),
+            "start_immediately": false,
+        }),
+    )
+    .await
+    .unwrap();
+    let task_id = added["task_id"].as_str().unwrap();
+    let record = h.store.get(task_id).unwrap().unwrap();
+    assert_eq!(record.url, "https://cdn.example/f.zip");
+    assert_eq!(mock.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn download_add_with_direct_never_calls_the_provider() {
+    let mock = Mock::new(&[(
+        "api.real-debrid.com",
+        200,
+        r#"{"download":"https://cdn.example/f.zip"}"#,
+    )]);
+    let h = harness(Arc::clone(&mock));
+    call(
+        &h.manager,
+        "debrid.account.add",
+        json!({ "provider": "realdebrid", "token": "t1", "id": "a" }),
+    )
+    .await
+    .unwrap();
+    let added = call(
+        &h.manager,
+        "download.add",
+        json!({
+            "url": "https://hoster.example/f.zip",
+            "destination_dir": h._dir.path().to_string_lossy(),
+            "start_immediately": false,
+            "direct": true,
+        }),
+    )
+    .await
+    .unwrap();
+    let record = h
+        .store
+        .get(added["task_id"].as_str().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.url, "https://hoster.example/f.zip");
+    assert_eq!(mock.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn download_add_keeps_the_original_link_when_the_provider_cannot_help() {
+    // No canned answer: the provider 404s, so resolution fails and the add
+    // must still succeed with the link the user gave.
+    let mock = Mock::new(&[]);
+    let h = harness(Arc::clone(&mock));
+    call(
+        &h.manager,
+        "debrid.account.add",
+        json!({ "provider": "realdebrid", "token": "t1", "id": "a" }),
+    )
+    .await
+    .unwrap();
+    let added = call(
+        &h.manager,
+        "download.add",
+        json!({
+            "url": "https://hoster.example/f.zip",
+            "destination_dir": h._dir.path().to_string_lossy(),
+            "start_immediately": false,
+        }),
+    )
+    .await
+    .unwrap();
+    let record = h
+        .store
+        .get(added["task_id"].as_str().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.url, "https://hoster.example/f.zip");
+}

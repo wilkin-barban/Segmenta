@@ -256,3 +256,42 @@ fn a_failing_feed_is_reported_instead_of_looking_empty() {
     assert_eq!(feeds[0]["last_error"], "ERR_RSS_UNREACHABLE", "{feeds}");
     assert!(feeds[0]["last_error_at"].as_i64().is_some(), "{feeds}");
 }
+
+#[test]
+fn torrent_items_become_torrent_tasks() {
+    let _guard = serial();
+    let body = r#"<?xml version="1.0"?>
+<rss version="2.0"><channel>
+  <title>Torrents</title>
+  <item><title>Magnet release</title><guid>t-1</guid><link>magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&amp;dn=Release</link></item>
+  <item><title>Plain file</title><guid>t-2</guid><link>http://127.0.0.1:9/plain.bin</link></item>
+</channel></rss>"#;
+    let server = FeedServer::start(body);
+    let daemon = Daemon::fresh();
+    daemon.call(
+        "rss.feed.add",
+        json!({ "url": server.url(), "name": "Torrents" }),
+    );
+
+    let first = daemon.call("rss.check_now", json!({}));
+    assert_eq!(first["added"], 2, "{first}");
+
+    let tasks = daemon.call("download.list", json!({}));
+    let list = tasks.as_array().unwrap();
+    // The magnet item became a torrent task (its kind is `magnet`, not a
+    // direct download), and the plain item stayed a direct download.
+    assert!(
+        list.iter().any(|task| task["media_kind"] == "magnet"
+            && task["url"].as_str().unwrap().starts_with("magnet:")),
+        "{tasks}"
+    );
+    assert!(
+        list.iter()
+            .any(|task| task["url"] == "http://127.0.0.1:9/plain.bin"),
+        "{tasks}"
+    );
+
+    // Dedup covers torrent items too: a second poll adds nothing.
+    let second = daemon.call("rss.check_now", json!({}));
+    assert_eq!(second["added"], 0, "{second}");
+}

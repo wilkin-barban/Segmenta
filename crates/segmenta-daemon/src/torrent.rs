@@ -271,14 +271,16 @@ pub async fn shared_session(
 ///
 /// `sequential` asks librqbit for the first pieces of the payload, which is what makes an
 /// early play possible. The backend has no whole-torrent sequential switch: opening a
-/// [`librqbit::FileStream`] is the only public way to move piece priority, so the stream is
-/// held open while the task runs and dropped with it. Without that handle the pieces come
-/// in whatever order the peers offer, and the caller must not promise ordered playback.
+/// [`librqbit::FileStream`] is the only public way to move piece priority, so one stream
+/// per file is held open while the task runs and dropped with it — every file gets its
+/// head prioritized, not only the first one. Without those handles the pieces come in
+/// whatever order the peers offer, and the caller must not promise ordered playback.
 pub async fn run_torrent(
     session: std::sync::Arc<librqbit::Session>,
     source: String,
     cancel: segmenta_core::engine::Canceller,
     sequential: bool,
+    file_count: usize,
     mut on_progress: impl FnMut(TorrentProgress),
 ) -> Result<(), String> {
     let response = session
@@ -299,18 +301,21 @@ pub async fn run_torrent(
             return Err("the torrent was opened in list-only mode".to_string())
         }
     };
-    // Held for the whole task: dropping the stream is what stops the prioritization.
-    let _priority = if sequential {
-        match handle.clone().stream(0).await {
-            Ok(stream) => Some(stream),
-            Err(err) => {
-                tracing::info!(error = %err, "sequential priority is unavailable for this torrent");
-                None
+    // Held for the whole task: dropping a stream is what stops its prioritization.
+    // One stream per file (capped: a torrent with thousands of files must not turn
+    // the priority hint into a resource problem), so sequential mode covers the
+    // whole payload instead of only the first file.
+    let mut _priority = Vec::new();
+    if sequential {
+        for index in 0..file_count.min(64) {
+            match handle.clone().stream(index).await {
+                Ok(stream) => _priority.push(stream),
+                Err(err) => {
+                    tracing::info!(error = %err, file = index, "sequential priority is unavailable for this file");
+                }
             }
         }
-    } else {
-        None
-    };
+    }
     loop {
         if cancel.is_cancelled() {
             let _ = session

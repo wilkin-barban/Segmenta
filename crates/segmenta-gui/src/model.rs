@@ -981,6 +981,9 @@ pub struct Settings {
     /// Interface every download socket is bound to; empty means the default route.
     #[serde(default)]
     pub vpn_interface: String,
+    /// Prioritize the first pieces of every torrent file (sequential mode).
+    #[serde(default)]
+    pub torrent_sequential: bool,
     /// Debrid provider: `none`, `realdebrid` or `alldebrid`.
     #[serde(default = "default_debrid_provider")]
     pub debrid_provider: String,

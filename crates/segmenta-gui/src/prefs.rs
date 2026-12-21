@@ -138,6 +138,21 @@ pub fn present(
     vpn.add(&vpn_interface);
     network.add(&vpn);
 
+    // -------------------------------------------------------------- Torrents
+    //
+    // `torrent_sequential` existed in the daemon with no control anywhere: the
+    // switch is the whole surface, the daemon does the prioritizing.
+    let torrents = adw::PreferencesGroup::builder()
+        .title(tr(locale(), Msg::PrefsTorrents))
+        .build();
+    let torrent_sequential = adw::SwitchRow::builder()
+        .title(tr(locale(), Msg::TorrentSequential))
+        .subtitle(tr(locale(), Msg::TorrentSequentialHint))
+        .active(settings.torrent_sequential)
+        .build();
+    torrents.add(&torrent_sequential);
+    network.add(&torrents);
+
     // ---------------------------------------------------------------- Debrid
     let debrid = adw::PreferencesGroup::builder()
         .title(tr(locale(), Msg::PrefsDebrid))
@@ -507,6 +522,12 @@ pub fn present(
         let save_vpn = Rc::clone(&save);
         vpn_interface.connect_apply(move |row| {
             save_vpn(json!({ "vpn_interface": row.text().trim() }));
+        });
+    }
+    {
+        let save_sequential = Rc::clone(&save);
+        torrent_sequential.connect_active_notify(move |row| {
+            save_sequential(json!({ "torrent_sequential": row.is_active() }));
         });
     }
     {
