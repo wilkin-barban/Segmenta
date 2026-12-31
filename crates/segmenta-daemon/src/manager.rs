@@ -30,8 +30,8 @@ use crate::rpc::{
     GalleryAddParams, ListParams, MediaAddParams, MediaProbeParams, MediaStatusParams,
     PackageAssignParams, PackageCreateParams, PackageIdParams, PackageRenameParams,
     QueueCreateParams, QueueRemoveParams, QueueScheduleParams, RemoteEnableParams, RpcError,
-    RssCheckParams, RssFeedAddParams, RssFeedIdParams, SegmentView, SiteLoginOriginParams,
-    SiteLoginSetParams, SiteRuleIdParams, SiteRuleParams, TaskIdParams,
+    RssCheckParams, RssFeedAddParams, RssFeedIdParams, RssFeedUpdateParams, SegmentView,
+    SiteLoginOriginParams, SiteLoginSetParams, SiteRuleIdParams, SiteRuleParams, TaskIdParams,
 };
 use crate::scheduler::{resolve_schedule, Clock, LocalClock, QueueSchedule};
 use crate::secrets::SecretStore;
@@ -228,6 +228,19 @@ pub struct Manager {
     /// Wake-up of the queue scheduler, signalled whenever a task stops running.
     scheduler_wake: Arc<Notify>,
     started: std::time::Instant,
+}
+
+/// The editable fields of an RSS feed after the validation shared by
+/// `rss.feed.add` and `rss.feed.update` (Fase 5, ítem 5).
+struct RssFeedFields {
+    /// Normalized feed URL.
+    url: String,
+    /// Title filter, when one was supplied.
+    filter: Option<String>,
+    /// Destination directory, when one was supplied.
+    destination: Option<String>,
+    /// Minutes between polls, when one was supplied.
+    interval: Option<u32>,
 }
 
 impl Manager {
@@ -1520,17 +1533,61 @@ impl Manager {
         })
     }
 
-    /// `rss.feed.add`: register a feed after checking its URL is safe to fetch.
-    fn rss_feed_add(&self, params: RssFeedAddParams) -> Result<Value, RpcError> {
-        let url = url::Url::parse(params.url.trim())
+    /// The validation `rss.feed.add` and `rss.feed.update` share, so an edit
+    /// is held to exactly the rules of the subscription it rewrites: an
+    /// http(s) URL that parses, a filter that compiles (a pattern with no
+    /// alternative is unusable, see `rss::matches_filter`), an absolute
+    /// destination and an interval inside 5..=1440 minutes. Returns the
+    /// normalized URL and the fields as supplied (`None` stays `None`: each
+    /// caller decides its own default).
+    fn rss_feed_fields(
+        url: &str,
+        filter: Option<String>,
+        destination: Option<String>,
+        interval_minutes: Option<u32>,
+    ) -> Result<RssFeedFields, RpcError> {
+        let url = url::Url::parse(url.trim())
             .map_err(|err| RpcError::invalid_params(format!("invalid url: {err}")))?;
         segmenta_core::urlssrf::validate_scheme(&url).map_err(|_| {
             RpcError::new(1085, "ERR_RSS_UNSAFE_URL", "the feed url must be http(s)")
         })?;
+        let filter = filter.filter(|f| !f.trim().is_empty());
+        if let Some(filter) = &filter {
+            if !crate::rss::filter_is_valid(filter) {
+                return Err(RpcError::invalid_params("invalid filter"));
+            }
+        }
+        let destination = destination.filter(|dir| !dir.trim().is_empty());
+        if let Some(destination) = &destination {
+            if !std::path::Path::new(destination).is_absolute() {
+                return Err(RpcError::invalid_params("destination must be absolute"));
+            }
+        }
+        if let Some(interval) = interval_minutes {
+            if !(5..=24 * 60).contains(&interval) {
+                return Err(RpcError::invalid_params("interval_minutes out of range"));
+            }
+        }
+        Ok(RssFeedFields {
+            url: url.to_string(),
+            filter,
+            destination,
+            interval: interval_minutes,
+        })
+    }
+
+    /// `rss.feed.add`: register a feed after checking its URL is safe to fetch.
+    fn rss_feed_add(&self, params: RssFeedAddParams) -> Result<Value, RpcError> {
+        let fields = Self::rss_feed_fields(
+            &params.url,
+            params.filter,
+            params.destination,
+            params.interval_minutes,
+        )?;
+        let url = fields.url;
         let settings = self.settings();
-        let destination = params
+        let destination = fields
             .destination
-            .filter(|dir| !dir.trim().is_empty())
             .unwrap_or_else(|| settings.download_dir.clone());
         if !std::path::Path::new(&destination).is_absolute() {
             return Err(RpcError::invalid_params("destination must be absolute"));
@@ -1539,22 +1596,67 @@ impl Manager {
         let name = params
             .name
             .filter(|name| !name.trim().is_empty())
-            .unwrap_or_else(|| url.host_str().unwrap_or("feed").to_string());
-        let interval = params.interval_minutes.unwrap_or(60).clamp(5, 24 * 60);
+            .unwrap_or_else(|| {
+                url::Url::parse(&url)
+                    .ok()
+                    .and_then(|parsed| parsed.host_str().map(str::to_string))
+                    .unwrap_or_else(|| "feed".to_string())
+            });
         self.store
             .create_rss_feed(&crate::store::RssFeed {
                 id: feed_id.clone(),
-                url: url.to_string(),
+                url,
                 name,
-                filter_regex: params.filter.filter(|f| !f.trim().is_empty()),
+                filter_regex: fields.filter,
                 destination,
-                check_interval_mins: interval,
+                check_interval_mins: fields.interval.unwrap_or(60),
                 last_checked_at: None,
                 last_error: None,
                 last_error_at: None,
             })
             .map_err(store_error)?;
         Ok(json!({ "feed_id": feed_id }))
+    }
+
+    /// `rss.feed.update`: rewrite the editable fields of an existing feed
+    /// (Fase 5, ítem 5; cierra T13). The row keeps its id, its last poll and
+    /// error stamps and its seen items: editing is not deleting and
+    /// recreating. An unknown feed gets the same error as `rss.feed.remove`.
+    fn rss_feed_update(&self, params: RssFeedUpdateParams) -> Result<Value, RpcError> {
+        let existing = self
+            .store
+            .rss_feeds()
+            .map_err(store_error)?
+            .into_iter()
+            .find(|feed| feed.id == params.feed_id)
+            .ok_or_else(|| RpcError::invalid_params("unknown feed"))?;
+        let fields = Self::rss_feed_fields(
+            &params.url,
+            params.filter,
+            params.destination,
+            params.interval_minutes,
+        )?;
+        let name = params
+            .name
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| existing.name.clone());
+        let updated = crate::store::RssFeed {
+            id: existing.id.clone(),
+            url: fields.url,
+            name,
+            filter_regex: fields.filter,
+            destination: fields
+                .destination
+                .unwrap_or_else(|| existing.destination.clone()),
+            check_interval_mins: fields.interval.unwrap_or(existing.check_interval_mins),
+            last_checked_at: existing.last_checked_at,
+            last_error: existing.last_error.clone(),
+            last_error_at: existing.last_error_at,
+        };
+        if !self.store.update_rss_feed(&updated).map_err(store_error)? {
+            return Err(RpcError::invalid_params("unknown feed"));
+        }
+        Ok(json!({ "feed_id": existing.id, "updated": true }))
     }
 
     /// Pause every torrent in flight when the VPN interface stopped being usable.
@@ -5231,6 +5333,11 @@ impl RpcHandler for Manager {
                     let parsed: RssFeedAddParams = serde_json::from_value(parse(params)?)
                         .map_err(|err| RpcError::invalid_params(err.to_string()))?;
                     self.rss_feed_add(parsed)
+                }
+                "rss.feed.update" => {
+                    let parsed: RssFeedUpdateParams = serde_json::from_value(parse(params)?)
+                        .map_err(|err| RpcError::invalid_params(err.to_string()))?;
+                    self.rss_feed_update(parsed)
                 }
                 "rss.feed.remove" => {
                     let parsed: RssFeedIdParams = serde_json::from_value(parse(params)?)

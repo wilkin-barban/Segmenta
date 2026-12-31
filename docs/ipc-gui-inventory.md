@@ -69,6 +69,7 @@ excepciones justificadas.
 | `rss.feed.add` | gui | Panel RSS: formulario de suscripción. |
 | `rss.feed.list` | gui | Panel RSS: lista con último sondeo y último error por feed (Fase 3). |
 | `rss.feed.remove` | gui | Panel RSS: «Quitar». |
+| `rss.feed.update` | gui | Panel RSS: «Editar», el formulario del alta precargado. |
 | `settings.get` | gui | Preferencias: lectura de todos los ajustes. |
 | `settings.update` | gui | Preferencias: guardado de todos los ajustes. |
 | `site_login.list` | gui | Preferencias → Contraseñas de sitios. |

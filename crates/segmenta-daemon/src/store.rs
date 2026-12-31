@@ -2590,6 +2590,28 @@ impl Store {
         Ok(())
     }
 
+    /// Rewrite the editable fields of one feed; `false` when it did not exist.
+    ///
+    /// Only the columns the caller supplies are written: `last_checked_at`,
+    /// `last_error*` and the `rss_seen_items` of the feed survive an edit, so
+    /// editing never reimports what was already seen.
+    pub fn update_rss_feed(&self, feed: &RssFeed) -> Result<bool> {
+        let changed = self.lock().execute(
+            "UPDATE rss_feeds SET url = ?2, name = ?3, filter_regex = ?4, destination = ?5,
+                    check_interval_mins = ?6
+             WHERE id = ?1",
+            params![
+                feed.id,
+                feed.url,
+                feed.name,
+                feed.filter_regex,
+                feed.destination,
+                feed.check_interval_mins
+            ],
+        )?;
+        Ok(changed > 0)
+    }
+
     /// Every feed, oldest first.
     pub fn rss_feeds(&self) -> Result<Vec<RssFeed>> {
         let conn = self.lock();

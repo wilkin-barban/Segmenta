@@ -305,3 +305,107 @@ fn torrent_items_become_torrent_tasks() {
     let second = daemon.call("rss.check_now", json!({}));
     assert_eq!(second["added"], 0, "{second}");
 }
+
+#[test]
+fn editing_a_feed_changes_its_fields_and_keeps_its_seen_history() {
+    let _guard = serial();
+    let server = FeedServer::start(&feed_body());
+    let daemon = Daemon::fresh();
+    let feed = daemon.call(
+        "rss.feed.add",
+        json!({ "url": server.url(), "name": "Releases", "filter": "1080p" }),
+    );
+    let feed_id = feed["feed_id"].as_str().unwrap().to_string();
+
+    let first = daemon.call("rss.check_now", json!({}));
+    assert_eq!(first["added"], 1, "{first}");
+
+    let other_dir = daemon.base.join("otros").display().to_string();
+    let updated = daemon.call(
+        "rss.feed.update",
+        json!({
+            "feed_id": feed_id,
+            "name": "Editado",
+            "url": server.url(),
+            "filter": "1080p|720p",
+            "destination": other_dir,
+            "interval_minutes": 30
+        }),
+    );
+    assert_eq!(updated["feed_id"], feed_id, "{updated}");
+
+    let feeds = daemon.call("rss.feed.list", json!({}));
+    assert_eq!(feeds.as_array().unwrap().len(), 1, "{feeds}");
+    assert_eq!(feeds[0]["feed_id"], feed_id, "the id is preserved: {feeds}");
+    assert_eq!(feeds[0]["name"], "Editado");
+    assert_eq!(feeds[0]["filter"], "1080p|720p");
+    assert_eq!(feeds[0]["destination"], other_dir);
+    assert_eq!(feeds[0]["interval_minutes"], 30);
+    assert!(
+        feeds[0]["last_checked_at"].as_i64().is_some(),
+        "the last poll stamp is preserved: {feeds}"
+    );
+
+    // The already imported item is not reimported after the edit: only the
+    // 720p item, new under the widened filter, is added.
+    let second = daemon.call("rss.check_now", json!({}));
+    assert_eq!(second["added"], 1, "{second}");
+}
+
+#[test]
+fn editing_a_feed_rejects_what_adding_rejects() {
+    let _guard = serial();
+    let server = FeedServer::start(&feed_body());
+    let daemon = Daemon::fresh();
+    let feed = daemon.call(
+        "rss.feed.add",
+        json!({ "url": server.url(), "name": "Releases" }),
+    );
+    let feed_id = feed["feed_id"].as_str().unwrap().to_string();
+    let base = json!({
+        "feed_id": feed_id,
+        "name": "Editado",
+        "url": server.url(),
+        "filter": "1080p",
+        "destination": "/tmp/dl",
+        "interval_minutes": 30
+    });
+    let attempt = |patch: Value| {
+        let mut params = base.clone();
+        for (key, value) in patch.as_object().unwrap() {
+            params[key] = value.clone();
+        }
+        daemon.request("rss.feed.update", params)
+    };
+
+    let bad_url = attempt(json!({ "url": "://bad" }));
+    assert!(bad_url.get("error").is_some(), "{bad_url}");
+    let unsafe_reply = attempt(json!({ "url": "file:///etc/passwd" }));
+    assert_eq!(unsafe_reply["error"]["code"], 1085, "{unsafe_reply}");
+    let bad_filter = attempt(json!({ "filter": "|" }));
+    assert!(bad_filter.get("error").is_some(), "{bad_filter}");
+    let relative = attempt(json!({ "destination": "relative/path" }));
+    assert!(relative.get("error").is_some(), "{relative}");
+    let too_fast = attempt(json!({ "interval_minutes": 4 }));
+    assert!(too_fast.get("error").is_some(), "{too_fast}");
+    let too_slow = attempt(json!({ "interval_minutes": 1441 }));
+    assert!(too_slow.get("error").is_some(), "{too_slow}");
+
+    // An unknown feed gets the same error `rss.feed.remove` gives.
+    let unknown = daemon.request(
+        "rss.feed.update",
+        json!({
+            "feed_id": "nope",
+            "name": "Editado",
+            "url": server.url(),
+            "destination": "/tmp/dl"
+        }),
+    );
+    let remove_unknown = daemon.request("rss.feed.remove", json!({ "feed_id": "nope" }));
+    assert_eq!(unknown["error"], remove_unknown["error"], "{unknown}");
+
+    // None of the rejected edits touched the stored feed.
+    let feeds = daemon.call("rss.feed.list", json!({}));
+    assert_eq!(feeds[0]["name"], "Releases", "{feeds}");
+    assert_eq!(feeds[0]["url"], server.url(), "{feeds}");
+}
