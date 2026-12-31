@@ -56,9 +56,19 @@ impl Daemon {
             json!({"jsonrpc":"2.0","id":1,"method":method,"params":params})
         )
         .unwrap();
-        let mut line = String::new();
-        BufReader::new(stream).read_line(&mut line).unwrap();
-        let reply: Value = serde_json::from_str(&line).unwrap();
+        let mut reader = BufReader::new(stream);
+        let reply = loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let reply: Value = serde_json::from_str(&line).unwrap();
+            // The daemon interleaves `download.event` notifications with the
+            // responses on the same connection, and the GUI client demultiplexes
+            // by id: only a frame carrying `result` or `error` answers this
+            // request, so keep reading until it arrives.
+            if reply.get("result").is_some() || reply.get("error").is_some() {
+                break reply;
+            }
+        };
         assert!(reply.get("error").is_none(), "{method}: {reply}");
         reply["result"].clone()
     }
@@ -75,9 +85,19 @@ impl Daemon {
             json!({"jsonrpc":"2.0","id":1,"method":method,"params":params})
         )
         .unwrap();
-        let mut line = String::new();
-        BufReader::new(stream).read_line(&mut line).unwrap();
-        serde_json::from_str(&line).unwrap()
+        let mut reader = BufReader::new(stream);
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let reply: Value = serde_json::from_str(&line).unwrap();
+            // The daemon interleaves `download.event` notifications with the
+            // responses on the same connection, and the GUI client demultiplexes
+            // by id: only a frame carrying `result` or `error` answers this
+            // request, so keep reading until it arrives.
+            if reply.get("result").is_some() || reply.get("error").is_some() {
+                return reply;
+            }
+        }
     }
 }
 
