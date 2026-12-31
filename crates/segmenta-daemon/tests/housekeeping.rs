@@ -89,6 +89,7 @@ fn record_at(id: &str, status: DownloadStatus, path: &Path) -> DownloadRecord {
         postprocess_exit: None,
         postprocess_message: None,
         scheduled_at: None,
+        password_required: false,
     }
 }
 

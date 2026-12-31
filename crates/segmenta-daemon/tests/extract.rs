@@ -94,7 +94,7 @@ fn extracts_into_the_destination_and_preserves_the_source() {
     std::fs::write(&archive, b"archive").unwrap();
     extracting_stub(dir.path(), "safe.txt", &["safe.txt"]);
 
-    let outcome = extract(&archive, true, None, &[dir.path().to_path_buf()]);
+    let outcome = extract(&archive, None, &[dir.path().to_path_buf()]);
 
     assert!(
         matches!(outcome, Extraction::Succeeded { .. }),
@@ -118,7 +118,7 @@ fn rejects_parent_traversal_before_extracting_anything() {
     std::fs::write(&archive, b"archive").unwrap();
     extracting_stub(dir.path(), "../escaped.txt", &["escaped.txt"]);
 
-    let outcome = extract(&archive, true, None, &[dir.path().to_path_buf()]);
+    let outcome = extract(&archive, None, &[dir.path().to_path_buf()]);
 
     assert!(
         matches!(outcome, Extraction::Rejected { .. }),
@@ -138,7 +138,7 @@ fn rejects_absolute_entries() {
     std::fs::write(&archive, b"archive").unwrap();
     extracting_stub(dir.path(), "/etc/passwd", &["passwd"]);
 
-    let outcome = extract(&archive, true, None, &[dir.path().to_path_buf()]);
+    let outcome = extract(&archive, None, &[dir.path().to_path_buf()]);
 
     assert!(
         matches!(outcome, Extraction::Rejected { .. }),
@@ -155,7 +155,7 @@ fn degrades_without_an_available_tool() {
     std::fs::write(&archive, b"archive").unwrap();
     let empty = tempfile::tempdir().unwrap();
 
-    let outcome = extract(&archive, false, None, &[empty.path().to_path_buf()]);
+    let outcome = extract(&archive, None, &[empty.path().to_path_buf()]);
 
     assert!(
         matches!(outcome, Extraction::Unavailable { .. }),
@@ -168,23 +168,25 @@ fn degrades_without_an_available_tool() {
 }
 
 #[test]
-fn removes_the_source_only_when_asked_and_successful() {
+fn extract_never_removes_the_source() {
+    // Fase 5, item 6: extract() publishes and returns; the daemon decides the
+    // original's fate (trash, never a definitive delete from here).
     let _guard = serial();
     let dir = tempfile::tempdir().unwrap();
     let archive = dir.path().join("bundle.zip");
     std::fs::write(&archive, b"archive").unwrap();
     extracting_stub(dir.path(), "safe.txt", &["safe.txt"]);
 
-    let kept = extract(&archive, false, None, &[dir.path().to_path_buf()]);
-    assert!(matches!(kept, Extraction::Succeeded { .. }), "{kept:?}");
+    let outcome = extract(&archive, None, &[dir.path().to_path_buf()]);
     assert!(
-        !archive.exists(),
-        "successful extraction may drop the source"
+        matches!(outcome, Extraction::Succeeded { .. }),
+        "{outcome:?}"
+    );
+    assert!(
+        archive.exists(),
+        "a successful extraction leaves the source in place"
     );
 
-    std::fs::write(&archive, b"archive").unwrap();
-    let failing = stub(dir.path(), "unzip", "exit 2");
-    assert!(failing.exists());
     let dir_without_7z = tempfile::tempdir().unwrap();
     let archive_failure = dir_without_7z.path().join("bundle.zip");
     std::fs::write(&archive_failure, b"archive").unwrap();
@@ -195,7 +197,6 @@ fn removes_the_source_only_when_asked_and_successful() {
     );
     let failed = extract(
         &archive_failure,
-        false,
         None,
         &[dir_without_7z.path().to_path_buf()],
     );
@@ -218,7 +219,7 @@ fn rejects_a_staged_symlink() {
         "if [ \"$1\" = l ]; then printf '%s\\n' '----------' 'Path = link'; exit 0; fi\nout='.'\nfor arg in \"$@\"; do case \"$arg\" in -o*) out=\"${arg#-o}\";; esac; done\nln -s /etc \"$out/link\"",
     );
 
-    let outcome = extract(&archive, true, None, &[dir.path().to_path_buf()]);
+    let outcome = extract(&archive, None, &[dir.path().to_path_buf()]);
 
     assert!(
         matches!(outcome, Extraction::Rejected { .. }),
@@ -281,6 +282,7 @@ fn record(id: &str, url: &str, dir: &Path) -> DownloadRecord {
         postprocess_exit: None,
         postprocess_message: None,
         scheduled_at: None,
+        password_required: false,
     }
 }
 

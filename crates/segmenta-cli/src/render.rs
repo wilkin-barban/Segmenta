@@ -388,6 +388,7 @@ mod tests {
             error_message: None,
             quarantine_path: None,
             scheduled_at: None,
+            password_required: false,
             media_kind: None,
             playlist_title: None,
             segments: vec![SegmentView {

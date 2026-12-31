@@ -56,6 +56,7 @@ fn partial(id: &str, path: &Path, status: DownloadStatus) -> DownloadRecord {
         postprocess_exit: None,
         postprocess_message: None,
         scheduled_at: None,
+        password_required: false,
     }
 }
 
