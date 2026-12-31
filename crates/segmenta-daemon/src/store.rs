@@ -4,7 +4,7 @@
 //! The database never stores a secret: `download_secrets` and `site_logins` only keep
 //! an alias into the secret store (keyring or the 0600 fallback file).
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
@@ -1746,6 +1746,42 @@ impl Store {
             out.push(row?);
         }
         Ok(out)
+    }
+
+    /// Of `paths` (relative paths as `torrent_files.path` stores them), the ones
+    /// owned by a task whose destination folder is `destination_dir` (Fase 5,
+    /// items 8+9).
+    ///
+    /// Ownership is exact: a row in `torrent_files` with the same relative path
+    /// whose task's destination folder — the parent of its `final_path` — is
+    /// the folder asked about. The parent comparison happens in Rust because
+    /// `final_path` is a filesystem path, not a SQL string to slice.
+    pub fn owned_torrent_file_paths(
+        &self,
+        destination_dir: &Path,
+        paths: &[String],
+    ) -> Result<HashSet<String>> {
+        let mut owned = HashSet::new();
+        if paths.is_empty() {
+            return Ok(owned);
+        }
+        let conn = self.lock();
+        let placeholders = vec!["?"; paths.len()].join(", ");
+        let mut stmt = conn.prepare(&format!(
+            "SELECT tf.path, d.final_path FROM torrent_files tf
+             JOIN downloads d ON d.id = tf.download_id
+             WHERE tf.path IN ({placeholders})"
+        ))?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(paths.iter()), |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (path, final_path) = row?;
+            if Path::new(&final_path).parent() == Some(destination_dir) {
+                owned.insert(path);
+            }
+        }
+        Ok(owned)
     }
 
     /// Update lifecycle state and error fields.
