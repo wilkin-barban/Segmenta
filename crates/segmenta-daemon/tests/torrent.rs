@@ -647,3 +647,282 @@ async fn add_fails_with_the_probe_error_and_persists_nothing() {
         "a failed probe must not persist a task"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Fase 5, items 8+9: file selection honoured end to end and strict ownership
+// (`exists`/`owned` in the probe, `ERR_FILE_COLLISION` in the add).
+// ---------------------------------------------------------------------------
+
+/// SHA-256 hex digest of one file, so a test can prove a foreign file was
+/// not touched byte by byte.
+fn file_sha256(path: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    let bytes = std::fs::read(path).expect("read file for hashing");
+    let digest = Sha256::digest(&bytes);
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// An add that carries its own metadata (no re-probe), like the GUI sends
+/// after probing.
+fn carried_add(
+    destination: &Path,
+    info_hash: &str,
+    files: &[(u32, &str, u64, bool)],
+    extra: serde_json::Value,
+) -> serde_json::Value {
+    let files: Vec<serde_json::Value> = files
+        .iter()
+        .map(|(index, path, length, selected)| {
+            json!({ "index": index, "path": path, "length": length, "selected": selected })
+        })
+        .collect();
+    let total: u64 = files.iter().map(|f| f["length"].as_u64().unwrap()).sum();
+    let mut params = json!({
+        "url": "http://127.0.0.1:1/never-fetched.torrent",
+        "name": "Album",
+        "info_hash": info_hash,
+        "total_bytes": total,
+        "source_type": "torrent",
+        "destination_dir": destination.display().to_string(),
+        "files": files,
+    });
+    if let serde_json::Value::Object(map) = extra {
+        for (key, value) in map {
+            params[key] = value;
+        }
+    }
+    params
+}
+
+#[tokio::test]
+async fn probe_marks_exists_owned_and_reports_collisions() {
+    let dir = tempfile::tempdir().unwrap();
+    let (manager, _store) = manager_for(dir.path());
+    let destination = dir.path().join("torrentes");
+    // A previous task already registered in this destination owns two files.
+    manager
+        .call(
+            "torrent.add",
+            Some(carried_add(
+                &destination,
+                "1111111111111111111111111111111111111111",
+                &[(0, "owned.txt", 5, true), (1, "dir/owned2.txt", 7, true)],
+                json!({}),
+            )),
+        )
+        .await
+        .expect("previous add");
+    std::fs::create_dir_all(destination.join("dir")).unwrap();
+    std::fs::write(destination.join("owned.txt"), b"owned").unwrap();
+    std::fs::write(destination.join("dir/owned2.txt"), b"owned-2").unwrap();
+    std::fs::write(destination.join("foreign.txt"), b"foreign-content").unwrap();
+
+    // 5 + 15 + 3 bytes in 4-byte pieces needs 6 hashes.
+    let body = torrent_bytes(
+        "Album",
+        4,
+        None,
+        Some(&[
+            (vec!["owned.txt"], 5),
+            (vec!["foreign.txt"], 15),
+            (vec!["missing.txt"], 3),
+        ]),
+        6 * 20,
+    );
+    let server = segmenta_core::testserver::RangeServer::with_body(body).await;
+    let probe = manager
+        .call(
+            "torrent.probe",
+            Some(json!({
+                "url": server.url(),
+                "destination_dir": destination.display().to_string(),
+            })),
+        )
+        .await
+        .expect("probe with destination");
+    server.shutdown().await;
+    let files = probe["files"].as_array().expect("files array");
+    assert_eq!(files.len(), 3);
+    assert_eq!(files[0]["exists"], json!(true));
+    assert_eq!(files[0]["owned"], json!(true));
+    assert_eq!(files[1]["exists"], json!(true));
+    assert_eq!(files[1]["owned"], json!(false));
+    assert_eq!(files[2]["exists"], json!(false));
+    assert_eq!(files[2]["owned"], json!(false));
+    assert_eq!(probe["collisions"], json!(["foreign.txt"]));
+}
+
+#[tokio::test]
+async fn add_with_partial_selection_persists_selected_and_sums_only_selected_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (manager, _store) = manager_for(dir.path());
+    let destination = dir.path().join("torrentes");
+    let added = manager
+        .call(
+            "torrent.add",
+            Some(carried_add(
+                &destination,
+                "2222222222222222222222222222222222222222",
+                &[
+                    (0, "a.txt", 5, true),
+                    (1, "b.txt", 7, false),
+                    (2, "c.txt", 3, true),
+                ],
+                json!({}),
+            )),
+        )
+        .await
+        .expect("partial selection add");
+    let task_id = added["task_id"].as_str().unwrap().to_string();
+    let status = torrent_status(&manager, &task_id).await;
+    assert_eq!(status["total_bytes"], json!(8), "sum of the selected only");
+    let files = status["files"].as_array().expect("files array");
+    assert_eq!(files.len(), 3);
+    assert_eq!(files[0]["selected"], json!(true));
+    assert_eq!(files[1]["selected"], json!(false));
+    assert_eq!(files[2]["selected"], json!(true));
+}
+
+#[tokio::test]
+async fn add_with_foreign_collision_without_confirmation_is_rejected_and_touches_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (manager, store) = manager_for(dir.path());
+    let destination = dir.path().join("torrentes");
+    std::fs::create_dir_all(&destination).unwrap();
+    let foreign = destination.join("foreign.txt");
+    std::fs::write(&foreign, b"do not touch me").unwrap();
+    let hash_before = file_sha256(&foreign);
+
+    let err = manager
+        .call(
+            "torrent.add",
+            Some(carried_add(
+                &destination,
+                "3333333333333333333333333333333333333333",
+                &[(0, "foreign.txt", 15, true), (1, "ok.txt", 3, true)],
+                json!({}),
+            )),
+        )
+        .await
+        .expect_err("a foreign collision without confirmation must be rejected");
+    assert_eq!(err.code, 1088);
+    assert_eq!(err.data.as_ref().unwrap()["code"], "ERR_FILE_COLLISION");
+    assert!(
+        err.message.contains("foreign.txt"),
+        "the message lists the conflicting path: {}",
+        err.message
+    );
+    assert!(
+        store.list(None, 10, 0).unwrap().is_empty(),
+        "a rejected add must not persist a task"
+    );
+    assert_eq!(file_sha256(&foreign), hash_before, "foreign file untouched");
+    assert!(!destination.join("ok.txt").exists());
+}
+
+#[tokio::test]
+async fn add_collision_message_lists_five_paths_and_counts_the_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    let (manager, _store) = manager_for(dir.path());
+    let destination = dir.path().join("torrentes");
+    std::fs::create_dir_all(&destination).unwrap();
+    let mut files: Vec<(u32, &str, u64, bool)> = Vec::new();
+    let names: Vec<String> = (1..=7).map(|n| format!("col{n}.txt")).collect();
+    for (index, name) in names.iter().enumerate() {
+        std::fs::write(destination.join(name), b"x").unwrap();
+        files.push((index as u32, name.as_str(), 1, true));
+    }
+    let err = manager
+        .call(
+            "torrent.add",
+            Some(carried_add(
+                &destination,
+                "4444444444444444444444444444444444444444",
+                &files,
+                json!({}),
+            )),
+        )
+        .await
+        .expect_err("seven collisions must be rejected");
+    assert_eq!(err.code, 1088);
+    assert!(err.message.contains("col5.txt"), "{}", err.message);
+    assert!(!err.message.contains("col6.txt"), "{}", err.message);
+    assert!(err.message.contains("2 more"), "{}", err.message);
+}
+
+#[tokio::test]
+async fn add_with_foreign_collision_and_overwrite_foreign_succeeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let (manager, _store) = manager_for(dir.path());
+    let destination = dir.path().join("torrentes");
+    std::fs::create_dir_all(&destination).unwrap();
+    std::fs::write(destination.join("foreign.txt"), b"foreign-content").unwrap();
+    let added = manager
+        .call(
+            "torrent.add",
+            Some(carried_add(
+                &destination,
+                "5555555555555555555555555555555555555555",
+                &[(0, "foreign.txt", 15, true)],
+                json!({ "overwrite_foreign": true }),
+            )),
+        )
+        .await
+        .expect("a confirmed overwrite must add normally");
+    assert!(added["task_id"].as_str().is_some());
+}
+
+#[tokio::test]
+async fn add_readding_own_files_does_not_collide() {
+    let dir = tempfile::tempdir().unwrap();
+    let (manager, _store) = manager_for(dir.path());
+    let destination = dir.path().join("torrentes");
+    manager
+        .call(
+            "torrent.add",
+            Some(carried_add(
+                &destination,
+                "6666666666666666666666666666666666666666",
+                &[(0, "owned.txt", 5, true)],
+                json!({}),
+            )),
+        )
+        .await
+        .expect("first add");
+    std::fs::write(destination.join("owned.txt"), b"owned").unwrap();
+    let added = manager
+        .call(
+            "torrent.add",
+            Some(carried_add(
+                &destination,
+                "7777777777777777777777777777777777777777",
+                &[(0, "owned.txt", 5, true)],
+                json!({}),
+            )),
+        )
+        .await
+        .expect("re-adding own files must not collide");
+    assert!(added["task_id"].as_str().is_some());
+}
+
+#[tokio::test]
+async fn add_ignores_collisions_of_unselected_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let (manager, _store) = manager_for(dir.path());
+    let destination = dir.path().join("torrentes");
+    std::fs::create_dir_all(&destination).unwrap();
+    std::fs::write(destination.join("foreign.txt"), b"foreign-content").unwrap();
+    let added = manager
+        .call(
+            "torrent.add",
+            Some(carried_add(
+                &destination,
+                "8888888888888888888888888888888888888888",
+                &[(0, "foreign.txt", 15, false), (1, "ok.txt", 3, true)],
+                json!({}),
+            )),
+        )
+        .await
+        .expect("an unselected foreign file must not block the add");
+    assert!(added["task_id"].as_str().is_some());
+}
