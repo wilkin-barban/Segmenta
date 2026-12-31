@@ -52,6 +52,11 @@ const ERR_FILE_DELETE_FAILED: i64 = 1048;
 /// with `ERR_VPN_TORRENT_UNSUPPORTED` and 1084-1086 belong to `download.keep`.
 const ERR_EXTRACT_PASSWORD: i64 = 1087;
 
+/// `torrent.add` over a file that exists in the destination and does not
+/// belong to any Segmenta task, without `overwrite_foreign` (Fase 5,
+/// items 8+9). Next free code of the RPC error series after 1087.
+const ERR_FILE_COLLISION: i64 = 1088;
+
 /// Hard ceiling the engine accepts, used to clamp a stored per-site value.
 const CONNECTION_CEILING: usize = 128;
 
@@ -3450,6 +3455,54 @@ fn torrent_file_row(
     })
 }
 
+/// Paths of the selected files that already exist in `destination_dir` and
+/// are not owned by any registered task with that destination (Fase 5,
+/// item 9), in the order the add listed them.
+///
+/// `files` are the sanitized rows of the add and `specs` their selection:
+/// only a selected file can collide, because an unselected one is never
+/// written. Ownership comes from the store's exact definition.
+fn foreign_collisions(
+    store: &Store,
+    destination_dir: &Path,
+    specs: &[TorrentFileSpec],
+    files: &[TorrentFileInsert],
+) -> Result<Vec<String>, RpcError> {
+    let selected_paths: Vec<String> = specs
+        .iter()
+        .zip(files.iter())
+        .filter(|(spec, _)| spec.selected)
+        .map(|(_, file)| file.path.clone())
+        .collect();
+    if selected_paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let owned = store
+        .owned_torrent_file_paths(destination_dir, &selected_paths)
+        .map_err(store_error)?;
+    Ok(selected_paths
+        .into_iter()
+        .filter(|path| destination_dir.join(path).exists() && !owned.contains(path))
+        .collect())
+}
+
+/// The typed rejection of an add that would overwrite foreign files.
+///
+/// The message names at most five conflicting paths and counts the rest, so
+/// a caller (GUI, CLI, MCP, RSS — every client adds through `torrent.add`)
+/// can show exactly what would be overwritten.
+fn file_collision_error(collisions: &[String]) -> RpcError {
+    let shown = collisions.len().min(5);
+    let mut message = format!(
+        "files already exist in the destination and do not belong to Segmenta: {}",
+        collisions[..shown].join(", ")
+    );
+    if collisions.len() > shown {
+        message.push_str(&format!(" (and {} more)", collisions.len() - shown));
+    }
+    RpcError::new(ERR_FILE_COLLISION, "ERR_FILE_COLLISION", message)
+}
+
 /// Directory a task writes into, derived from its resolved `final_path`.
 ///
 /// `torrent.add` resolves the payload path inside the destination directory and only the
@@ -4803,8 +4856,54 @@ impl Manager {
             .get("url")
             .and_then(|v| v.as_str())
             .ok_or_else(|| RpcError::invalid_params("url parameter is required"))?;
+        // `destination_dir` is optional: the settings folder is the default,
+        // exactly like `torrent.add` resolves it (Fase 5, item 9).
+        let destination_dir = params
+            .get("destination_dir")
+            .and_then(|v| v.as_str())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(&self.settings().download_dir));
+        if !destination_dir.is_absolute() {
+            return Err(RpcError::invalid_params(
+                "destination_dir must be an absolute path",
+            ));
+        }
         let client = media_http_client()?;
-        crate::torrent::probe_torrent(&client, url).await
+        let mut result = crate::torrent::probe_torrent(&client, url).await?;
+        // Fill `exists`/`owned` per file and the top-level `collisions`:
+        // the paths that exist in the destination and are not owned.
+        let paths: Vec<String> = result["files"]
+            .as_array()
+            .map(|files| {
+                files
+                    .iter()
+                    .filter_map(|file| file["path"].as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !paths.is_empty() {
+            let owned = self
+                .store
+                .owned_torrent_file_paths(&destination_dir, &paths)
+                .map_err(store_error)?;
+            let mut collisions = Vec::new();
+            if let Some(files) = result["files"].as_array_mut() {
+                for file in files.iter_mut() {
+                    let Some(path) = file["path"].as_str().map(str::to_string) else {
+                        continue;
+                    };
+                    let exists = destination_dir.join(&path).exists();
+                    let is_owned = owned.contains(&path);
+                    file["exists"] = json!(exists);
+                    file["owned"] = json!(is_owned);
+                    if exists && !is_owned {
+                        collisions.push(path);
+                    }
+                }
+            }
+            result["collisions"] = json!(collisions);
+        }
+        Ok(result)
     }
 
     async fn torrent_add(&self, params: Value) -> Result<Value, RpcError> {
@@ -4829,6 +4928,12 @@ impl Manager {
         }
         let seed_after_complete = params
             .get("seed_after_complete")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        // Strict ownership (Fase 5, item 9): overwriting a file that is not
+        // Segmenta's needs this explicit confirmation, from any client.
+        let overwrite_foreign = params
+            .get("overwrite_foreign")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
 
@@ -4886,6 +4991,42 @@ impl Manager {
             .iter()
             .map(|spec| torrent_file_row(&destination_dir, spec))
             .collect::<Result<_, _>>()?;
+
+        // Strict ownership, before inserting anything (Fase 5, item 9): a
+        // selected file that exists in the destination and is not ours
+        // rejects the whole add unless the caller confirmed the overwrite.
+        // Magnets have no file list at add time and stay out of this guard.
+        if source_type != "magnet" && !overwrite_foreign {
+            let collisions = foreign_collisions(&self.store, &destination_dir, &specs, &files)?;
+            if !collisions.is_empty() {
+                return Err(file_collision_error(&collisions));
+            }
+        }
+        // The persisted total is the sum of the selected files only (item 8);
+        // a magnet keeps the probed total, which is all it has.
+        let total_bytes = if source_type == "magnet" {
+            total_bytes
+        } else {
+            Some(
+                specs
+                    .iter()
+                    .filter(|spec| spec.selected)
+                    .map(|spec| spec.length)
+                    .sum(),
+            )
+        };
+        // The indexes the runner will ask librqbit for, as `only_files` when
+        // the selection is a strict subset (item 8). Magnets stay unrestricted.
+        let selected_indexes: Vec<usize> = specs
+            .iter()
+            .filter(|spec| spec.selected)
+            .map(|spec| spec.file_index as usize)
+            .collect();
+        let only_files = if source_type == "magnet" {
+            None
+        } else {
+            crate::torrent::only_files_for(&selected_indexes, specs.len())
+        };
 
         let task_id = uuid::Uuid::new_v4().to_string();
         if !destination_dir.exists() {
@@ -5082,6 +5223,7 @@ impl Manager {
                         task_cancel,
                         sequential,
                         file_count,
+                        only_files,
                         |line| {
                             pipeline.report(line.downloaded, Some(line.total));
                         },
