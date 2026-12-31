@@ -241,6 +241,9 @@ pub struct DownloadItem {
     /// Moment in UTC RFC-3339 when the task is scheduled to start.
     #[serde(default)]
     pub scheduled_at: Option<String>,
+    /// The archive waits for an extraction password (Fase 5, item 7).
+    #[serde(default)]
+    pub password_required: bool,
 }
 
 /// Answer of `download.clean_completed`.

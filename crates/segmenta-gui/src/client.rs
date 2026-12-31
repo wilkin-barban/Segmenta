@@ -444,6 +444,31 @@ impl Client for DemoClient {
             "download.resume" => Self::set_status(&mut state, &params, "downloading"),
             "download.cancel" => Self::set_status(&mut state, &params, "cancelled"),
             "download.keep" => Self::set_status(&mut state, &params, "completed"),
+            "download.extract_password" => {
+                let task_id = params
+                    .get("task_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let password = params
+                    .get("password")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if password == "wrong" {
+                    return Err(ClientError::rpc(
+                        1087,
+                        "the password does not open this archive".to_string(),
+                    ));
+                }
+                if let Some(row) = state
+                    .rows
+                    .iter_mut()
+                    .find(|row| row["task_id"].as_str() == Some(task_id.as_str()))
+                {
+                    row["password_required"] = json!(false);
+                }
+                Ok(json!({ "task_id": task_id, "extracted": true }))
+            }
             "download.delete" => {
                 let task_id = params
                     .get("task_id")
