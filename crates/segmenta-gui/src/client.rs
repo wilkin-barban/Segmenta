@@ -554,6 +554,23 @@ impl Client for DemoClient {
                 }));
                 Ok(json!({ "feed_id": "feed-new" }))
             }
+            "rss.feed.update" => {
+                let feed_id = params["feed_id"].as_str().unwrap_or_default();
+                if let Some(feed) = state
+                    .rss_feeds
+                    .iter_mut()
+                    .find(|feed| feed["feed_id"].as_str() == Some(feed_id))
+                {
+                    feed["name"] = params["name"].clone();
+                    feed["url"] = params["url"].clone();
+                    feed["filter"] = params["filter"].clone();
+                    feed["destination"] = params["destination"].clone();
+                    if params["interval_minutes"].is_number() {
+                        feed["interval_minutes"] = params["interval_minutes"].clone();
+                    }
+                }
+                Ok(json!({ "feed_id": feed_id, "updated": true }))
+            }
             "rss.feed.remove" => Ok(json!({ "removed": true })),
             "rss.check_now" if state.rss_check_fails => Ok(json!({
                 "checked": state.rss_feeds.len(),
