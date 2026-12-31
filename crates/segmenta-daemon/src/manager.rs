@@ -27,11 +27,12 @@ use crate::postprocess::{HookOptions, HookRun, HookTarget};
 use crate::rpc::{
     AddDownloadParams, ArchiveCheckParams, ArchiveRepairParams, CancelParams, ChecksumParam,
     DebridResolveParams, DebridTokenParams, DeleteManyParams, DeleteParams, DownloadView,
-    GalleryAddParams, ListParams, MediaAddParams, MediaProbeParams, MediaStatusParams,
-    PackageAssignParams, PackageCreateParams, PackageIdParams, PackageRenameParams,
-    QueueCreateParams, QueueRemoveParams, QueueScheduleParams, RemoteEnableParams, RpcError,
-    RssCheckParams, RssFeedAddParams, RssFeedIdParams, RssFeedUpdateParams, SegmentView,
-    SiteLoginOriginParams, SiteLoginSetParams, SiteRuleIdParams, SiteRuleParams, TaskIdParams,
+    ExtractPasswordParams, GalleryAddParams, ListParams, MediaAddParams, MediaProbeParams,
+    MediaStatusParams, PackageAssignParams, PackageCreateParams, PackageIdParams,
+    PackageRenameParams, QueueCreateParams, QueueRemoveParams, QueueScheduleParams,
+    RemoteEnableParams, RpcError, RssCheckParams, RssFeedAddParams, RssFeedIdParams,
+    RssFeedUpdateParams, SegmentView, SiteLoginOriginParams, SiteLoginSetParams, SiteRuleIdParams,
+    SiteRuleParams, TaskIdParams,
 };
 use crate::scheduler::{resolve_schedule, Clock, LocalClock, QueueSchedule};
 use crate::secrets::SecretStore;
@@ -45,6 +46,11 @@ use crate::store::{
 /// New in 0.2.1: the row stays with `status = failed` and this code, so a half deletion
 /// is visible in the list instead of looking like a successful one.
 const ERR_FILE_DELETE_FAILED: i64 = 1048;
+
+/// `download.extract_password` with a password that does not open the archive
+/// (Fase 5, item 7). Next free code of the RPC error series: 1083 was retired
+/// with `ERR_VPN_TORRENT_UNSUPPORTED` and 1084-1086 belong to `download.keep`.
+const ERR_EXTRACT_PASSWORD: i64 = 1087;
 
 /// Hard ceiling the engine accepts, used to clamp a stored per-site value.
 const CONNECTION_CEILING: usize = 128;
@@ -629,6 +635,7 @@ impl Manager {
             media_kind: record.media_kind.clone(),
             playlist_title: record.playlist_title.clone(),
             scheduled_at: record.scheduled_at.clone(),
+            password_required: record.password_required,
         }
     }
 
@@ -772,6 +779,7 @@ impl Manager {
             postprocess_exit: None,
             postprocess_message: None,
             scheduled_at: scheduled_at.clone(),
+            password_required: false,
         };
         // Write the secret first: if there is no keyring the caller gets 1031 and no
         // task is created, so the sensitive header is never silently dropped.
@@ -946,6 +954,7 @@ impl Manager {
         let (event_tx, mut event_rx) = mpsc::channel(512);
         let store = Arc::clone(&self.store);
         let bus = Arc::clone(&self.bus);
+        let secrets = Arc::clone(&self.secrets);
         let progress = Arc::clone(&self.progress);
         let running = Arc::clone(&self.running);
         let id = task_id.to_string();
@@ -981,7 +990,7 @@ impl Manager {
             let outcome = engine.await.unwrap_or_else(|err| TaskOutcome::Failed {
                 error: CoreError::Network(format!("engine task panicked: {err}")),
             });
-            finish_task(&store, &bus, &progress, &id, outcome).await;
+            finish_task(&store, &bus, &secrets, &progress, &id, outcome).await;
             // The slot is free now: drop the in-flight entry before waking the queue
             // path, which reads it to decide how many tasks still fit, and wake the
             // scheduler instead of waiting for the next tick.
@@ -2747,6 +2756,82 @@ impl Manager {
         Ok(serde_json::to_value(self.view(&record, true)).unwrap_or(Value::Null))
     }
 
+    /// `download.extract_password`: the user supplies the password an encrypted
+    /// archive is waiting for (Fase 5, item 7). Only the extraction step runs.
+    /// On success the password enters the MRU list, the wait is cleared and
+    /// the original follows the trash policy; on failure the typed error
+    /// `ERR_EXTRACT_PASSWORD` answers and the wait stays.
+    async fn extract_password(&self, params: ExtractPasswordParams) -> Result<Value, RpcError> {
+        if params.password.is_empty() {
+            return Err(RpcError::invalid_params("password must not be empty"));
+        }
+        let record = self
+            .store
+            .get(&params.task_id)
+            .map_err(store_error)?
+            .ok_or_else(|| RpcError::task_not_found(&params.task_id))?;
+        if !record.password_required {
+            return Err(RpcError::invalid_params(
+                "the task is not waiting for an extraction password",
+            ));
+        }
+        let settings = self.settings();
+        let candidates = vec![ExtractCandidate {
+            value: params.password.clone(),
+            from_mru: false,
+        }];
+        let extraction = attempt_extraction(
+            &self.secrets,
+            &record,
+            &candidates,
+            settings.extract_remove_source,
+        )
+        .await;
+        match extraction {
+            crate::extract::Extraction::Succeeded { message } => {
+                // Only a password typed by the user that worked enters the MRU.
+                if let Err(err) =
+                    crate::extract::record_extract_password(&*self.secrets, &params.password)
+                {
+                    tracing::warn!(
+                        task_id = %params.task_id,
+                        error = %err,
+                        "the extraction password could not be remembered"
+                    );
+                }
+                let _ = self.store.set_password_required(&params.task_id, false);
+                self.store.record_postprocess(
+                    &params.task_id,
+                    PostprocessRecord {
+                        exit_code: None,
+                        message: message.clone(),
+                    },
+                );
+                self.bus.publish(
+                    "extract_password_accepted",
+                    Some(&params.task_id),
+                    json!({ "task_id": params.task_id }),
+                );
+                Ok(json!({
+                    "task_id": params.task_id,
+                    "extracted": true,
+                    "message": message,
+                }))
+            }
+            other => {
+                let message = other
+                    .message()
+                    .unwrap_or("the password does not open this archive")
+                    .to_string();
+                Err(RpcError::new(
+                    ERR_EXTRACT_PASSWORD,
+                    "ERR_EXTRACT_PASSWORD",
+                    message,
+                ))
+            }
+        }
+    }
+
     fn settings_get(&self) -> Result<Value, RpcError> {
         let settings = self.settings();
         serde_json::to_value(settings).map_err(|err| RpcError::internal(err.to_string()))
@@ -3180,6 +3265,7 @@ fn blank_record(file: &std::path::Path, url: &str, queue: &str) -> DownloadRecor
         playlist_count: None,
         batch_id: None,
         scheduled_at: None,
+        password_required: false,
     }
 }
 
@@ -3257,6 +3343,7 @@ impl crate::debrid_torrent_job::DownloadSink for ProductionDownloadSink {
             postprocess_exit: None,
             postprocess_message: None,
             scheduled_at: None,
+            password_required: false,
         };
         self.store
             .insert_download(&record)
@@ -3637,6 +3724,7 @@ fn handle_event(
 async fn finish_task(
     store: &Arc<Store>,
     bus: &Arc<EventBus>,
+    secrets: &Arc<dyn SecretStore>,
     progress: &Arc<Mutex<HashMap<String, ProgressSnapshot>>>,
     task_id: &str,
     outcome: TaskOutcome,
@@ -3677,7 +3765,7 @@ async fn finish_task(
             // after this function returns.
             // The hook and the antivirus scan decide whether this really completes: a
             // quarantined or unverifiable file must never be published as `completed`.
-            match run_postprocess(store, bus, task_id).await {
+            match run_postprocess(store, bus, secrets, task_id).await {
                 FinalizeOutcome::Clean => {
                     let _ = store.set_status(task_id, DownloadStatus::Completed, None);
                     tracing::info!(
@@ -3845,6 +3933,91 @@ async fn finish_task(
     }
 }
 
+/// One extraction password candidate and where it came from.
+struct ExtractCandidate {
+    /// The password itself. Never logged, never sent in an RPC answer.
+    value: String,
+    /// True when it comes from the MRU list: a success reorders it to the
+    /// front. The environment candidate is never persisted.
+    from_mru: bool,
+}
+
+/// The single point that builds the extraction candidate list (Fase 5,
+/// item 7): the `SEGMENTA_EXTRACT_PASSWORD` environment variable first
+/// (compatibility, never stored), then the MRU list of the secret store,
+/// most recent first.
+fn extract_candidates(secrets: &Arc<dyn SecretStore>) -> Vec<ExtractCandidate> {
+    let mut candidates = Vec::new();
+    if let Ok(value) = std::env::var("SEGMENTA_EXTRACT_PASSWORD") {
+        if !value.is_empty() {
+            candidates.push(ExtractCandidate {
+                value,
+                from_mru: false,
+            });
+        }
+    }
+    for value in crate::extract::load_extract_passwords(&**secrets) {
+        candidates.push(ExtractCandidate {
+            value,
+            from_mru: true,
+        });
+    }
+    candidates
+}
+
+/// Run the extraction step for a finished task's archive with `candidates`,
+/// applying the side effects the ficha mandates:
+///
+/// * an MRU candidate that opens the archive moves to the front of the list;
+/// * on success, with `remove_source` active, the original goes to the
+///   desktop trash (item 6) — never to a definitive delete — and a trash
+///   failure keeps the original in place and says so in the message;
+/// * when no candidate opens an encrypted archive the outcome is
+///   `Extraction::PasswordRequired` and nothing is touched.
+async fn attempt_extraction(
+    secrets: &Arc<dyn SecretStore>,
+    record: &DownloadRecord,
+    candidates: &[ExtractCandidate],
+    remove_source: bool,
+) -> crate::extract::Extraction {
+    let path = std::path::PathBuf::from(&record.final_path);
+    let values: Vec<String> = candidates.iter().map(|c| c.value.clone()).collect();
+    let search = crate::postprocess::engine_search_path();
+    let (extraction, used) = tokio::task::spawn_blocking(move || {
+        let refs: Vec<&str> = values.iter().map(String::as_str).collect();
+        crate::extract::extract_with_candidates(&path, &refs, &search)
+    })
+    .await
+    .unwrap_or_else(|err| {
+        (
+            crate::extract::Extraction::Failed {
+                message: format!("the extraction thread failed: {err}"),
+            },
+            None,
+        )
+    });
+    if let Some(index) = used {
+        if let Some(candidate) = candidates.get(index) {
+            if candidate.from_mru {
+                let _ = crate::extract::touch_extract_password(&**secrets, &candidate.value);
+            }
+        }
+    }
+    if matches!(extraction, crate::extract::Extraction::Succeeded { .. }) && remove_source {
+        let message = extraction.message().unwrap_or_default().to_string();
+        let note = match crate::trash::move_to_trash(Path::new(&record.final_path)) {
+            Ok(_) => "the original was moved to the trash".to_string(),
+            Err(err) => {
+                format!("the original could not be moved to the trash and stays in place: {err}")
+            }
+        };
+        return crate::extract::Extraction::Succeeded {
+            message: format!("{message}; {note}"),
+        };
+    }
+    extraction
+}
+
 /// Run the configured post-processing hook of a task that just finished downloading.
 ///
 /// Contract: OpenSpec 12 §4, implemented in [`crate::postprocess`]. This function only
@@ -3866,6 +4039,7 @@ async fn finish_task(
 async fn run_postprocess(
     store: &Arc<Store>,
     bus: &Arc<EventBus>,
+    secrets: &Arc<dyn SecretStore>,
     task_id: &str,
 ) -> FinalizeOutcome {
     let settings = match store.settings() {
@@ -3955,20 +4129,34 @@ async fn run_postprocess(
         HookRun::Skipped
     };
 
+    // One candidate list for both postprocess steps (Fase 5, item 7): the
+    // environment first, then the MRU list of the secret store.
+    let candidates = extract_candidates(secrets);
     let mut is_corrupted = false;
     if verify_archive {
         let path = std::path::PathBuf::from(&record.final_path);
-        let password = std::env::var("SEGMENTA_EXTRACT_PASSWORD")
-            .ok()
-            .filter(|value| !value.is_empty());
+        let values: Vec<String> = candidates.iter().map(|c| c.value.clone()).collect();
         let search = crate::postprocess::engine_search_path();
-        let integrity = tokio::task::spawn_blocking(move || {
-            crate::extract::check_archive(&path, password.as_deref(), &search)
+        let (integrity, used) = tokio::task::spawn_blocking(move || {
+            let refs: Vec<&str> = values.iter().map(String::as_str).collect();
+            crate::extract::check_archive_candidates(&path, &refs, &search)
         })
         .await
-        .unwrap_or_else(|err| crate::extract::Integrity::Corrupted {
-            message: format!("the archive check thread failed: {err}"),
+        .unwrap_or_else(|err| {
+            (
+                crate::extract::Integrity::Corrupted {
+                    message: format!("the archive check thread failed: {err}"),
+                },
+                None,
+            )
         });
+        if let Some(index) = used {
+            if let Some(candidate) = candidates.get(index) {
+                if candidate.from_mru {
+                    let _ = crate::extract::touch_extract_password(&**secrets, &candidate.value);
+                }
+            }
+        }
 
         match integrity {
             crate::extract::Integrity::Corrupted { message } => {
@@ -4002,19 +4190,25 @@ async fn run_postprocess(
 
     // A corrupted archive must not be extracted, moved or deleted.
     if !is_corrupted && extract_archive {
-        let path = std::path::PathBuf::from(&record.final_path);
-        let keep_source = !settings.extract_remove_source;
-        let password = std::env::var("SEGMENTA_EXTRACT_PASSWORD")
-            .ok()
-            .filter(|value| !value.is_empty());
-        let search = crate::postprocess::engine_search_path();
-        let extraction = tokio::task::spawn_blocking(move || {
-            crate::extract::extract(&path, keep_source, password.as_deref(), &search)
-        })
-        .await
-        .unwrap_or_else(|err| crate::extract::Extraction::Failed {
-            message: format!("the extraction thread failed: {err}"),
-        });
+        let extraction = attempt_extraction(
+            secrets,
+            &record,
+            &candidates,
+            settings.extract_remove_source,
+        )
+        .await;
+        if matches!(
+            extraction,
+            crate::extract::Extraction::PasswordRequired { .. }
+        ) {
+            // The download is complete; only the extraction waits for the user.
+            let _ = store.set_password_required(task_id, true);
+            bus.publish(
+                "extract_password_required",
+                Some(task_id),
+                json!({ "task_id": task_id, "path": record.final_path }),
+            );
+        }
         if let Some(message) = extraction.message() {
             let previous = run.outcome().map(|outcome| outcome.message.clone());
             let combined = match previous {
@@ -4370,6 +4564,7 @@ impl Manager {
             postprocess_exit: None,
             postprocess_message: None,
             scheduled_at: scheduled_at.clone(),
+            password_required: false,
         };
         self.store.insert_download(&record).map_err(store_error)?;
         self.bus.publish(
@@ -4466,6 +4661,7 @@ impl Manager {
             postprocess_exit: None,
             postprocess_message: None,
             scheduled_at: None,
+            password_required: false,
         };
         self.store.insert_download(&record).map_err(store_error)?;
         self.bus.publish(
@@ -4748,6 +4944,7 @@ impl Manager {
             postprocess_exit: None,
             postprocess_message: None,
             scheduled_at: None,
+            password_required: false,
         };
 
         self.store.insert_download(&record).map_err(store_error)?;
@@ -5159,6 +5356,11 @@ impl RpcHandler for Manager {
                     let parsed: TaskIdParams = serde_json::from_value(parse(params)?)
                         .map_err(|err| RpcError::invalid_params(err.to_string()))?;
                     self.status_download(&parsed.task_id)
+                }
+                "download.extract_password" => {
+                    let parsed: ExtractPasswordParams = serde_json::from_value(parse(params)?)
+                        .map_err(|err| RpcError::invalid_params(err.to_string()))?;
+                    self.extract_password(parsed).await
                 }
                 "download.pause" => {
                     let parsed: TaskIdParams = serde_json::from_value(parse(params)?)

@@ -50,7 +50,9 @@ CREATE TABLE IF NOT EXISTS downloads (
     -- Programación diferida para una fecha/hora exacta en UTC RFC-3339 (v6).
     scheduled_at TEXT,
     -- Paquete al que pertenece la descarga; NULL es "suelta" (v7).
-    package_id TEXT REFERENCES packages(id) ON DELETE SET NULL
+    package_id TEXT REFERENCES packages(id) ON DELETE SET NULL,
+    -- Espera de contraseña de extracción (v13, Fase 5 ítem 7).
+    password_required INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS download_headers (

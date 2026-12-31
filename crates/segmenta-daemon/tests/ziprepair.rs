@@ -96,6 +96,7 @@ fn record(id: &str, url: &str, final_path: &Path) -> DownloadRecord {
         postprocess_exit: None,
         postprocess_message: None,
         scheduled_at: None,
+        password_required: false,
     }
 }
 
@@ -142,7 +143,7 @@ async fn test_corrupted_range_computed_and_repaired_successfully() {
     std::fs::write(&archive_path, &corrupted_bytes).unwrap();
 
     // 1. zip_corrupted_ranges should detect ONLY entry 2's data span
-    let ranges = zip_corrupted_ranges(&archive_path).expect("scan corrupted ranges");
+    let ranges = zip_corrupted_ranges(&archive_path, None).expect("scan corrupted ranges");
     assert_eq!(
         ranges,
         vec![expected_range],
@@ -262,7 +263,7 @@ async fn test_network_failure_after_buffering_leaves_file_byte_identical() {
 
     let hash_before = sha256_of_file(&archive_path);
 
-    let ranges = zip_corrupted_ranges(&archive_path).expect("ranges");
+    let ranges = zip_corrupted_ranges(&archive_path, None).expect("ranges");
     assert_eq!(
         ranges.len(),
         2,

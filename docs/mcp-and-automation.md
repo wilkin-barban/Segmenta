@@ -91,13 +91,13 @@ confiables; el daemon sigue autorizando por UID del socket.
 Ajustes (todos apagados por defecto):
 
 - `extract_archives` (`false`): extrae un archivo terminado en su propia carpeta.
-- `extract_remove_source` (`false`): borra el comprimido **solo** si la extracción se completó.
+- `extract_remove_source` (`false`): mueve el comprimido a la **papelera** del escritorio (`gio trash`) **solo** si la extracción se completó; si la papelera falla, el original se queda donde está y el mensaje lo dice. Nunca es un borrado definitivo.
 
 Formatos: los que resuelve la herramienta externa (`zip`, `7z`, `rar` y volúmenes multiparte).
 Dependencia del sistema: `7z` (`p7zip-full`) y, si falta, `unzip` para zip. Sin ninguna de las dos,
 la fase se omite con un mensaje y la descarga sigue completada.
 
-Contraseñas: variable de entorno `SEGMENTA_EXTRACT_PASSWORD` en el proceso del daemon. No se guarda
+Contraseñas: la variable de entorno `SEGMENTA_EXTRACT_PASSWORD` en el proceso del daemon (compatibilidad, no se guarda) y la lista MRU del llavero (alias `extract/passwords`, la más reciente primero, tope 10), que solo crece con contraseñas que el usuario escribe en el diálogo de la GUI y que abrieron el archivo. Si ninguna candidata abre un comprimido cifrado, la tarea queda completada con `password_required` y espera la contraseña por `download.extract_password`. No se guarda
 en la base de datos.
 
 Protección: se listan las entradas antes de extraer y se rechaza el archivo completo si alguna ruta

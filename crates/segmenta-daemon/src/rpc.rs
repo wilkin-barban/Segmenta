@@ -404,6 +404,19 @@ pub struct DownloadView {
     /// Moment when the task is scheduled to start (UTC RFC-3339).
     #[serde(default)]
     pub scheduled_at: Option<String>,
+    /// The archive waits for an extraction password (Fase 5, item 7).
+    #[serde(default)]
+    pub password_required: bool,
+}
+
+/// Parameters of `download.extract_password` (Fase 5, item 7).
+#[derive(Debug, Clone, Deserialize)]
+pub struct ExtractPasswordParams {
+    /// Task identifier.
+    pub task_id: String,
+    /// Password the user typed for this archive. It is never echoed back:
+    /// on success it only enters the daemon's MRU list in the secret store.
+    pub password: String,
 }
 
 /// Public view of one segment.

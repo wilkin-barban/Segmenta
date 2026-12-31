@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Current schema version, stored in `PRAGMA user_version`.
-pub const SCHEMA_VERSION: i64 = 12;
+pub const SCHEMA_VERSION: i64 = 13;
 
 const SCHEMA_SQL: &str = include_str!("schema.sql");
 
@@ -405,6 +405,10 @@ pub struct DownloadRecord {
     pub batch_id: Option<String>,
     /// Moment in UTC RFC-3339 when the task is scheduled to start.
     pub scheduled_at: Option<String>,
+    /// The download finished but its archive is encrypted and no known
+    /// password opens it: it waits for `download.extract_password` (Fase 5,
+    /// ítem 7). The task keeps its `completed` status.
+    pub password_required: bool,
 }
 
 /// One row of `torrents`.
@@ -1384,6 +1388,14 @@ impl Store {
                 );",
             )?;
         }
+        if current < 13 && !has_column(&tx, "downloads", "password_required")? {
+            // Fase 5, ítem 7: a finished task whose archive waits for an
+            // extraction password. Additive, default false: every existing
+            // task simply is not waiting.
+            tx.execute_batch(
+                "ALTER TABLE downloads ADD COLUMN password_required INTEGER NOT NULL DEFAULT 0",
+            )?;
+        }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
         Ok(SCHEMA_VERSION)
@@ -1582,9 +1594,9 @@ impl Store {
                 status, supports_ranges, etag, last_modified, content_type, expected_checksum,
                 error_code, error_message, retry_count, priority, queue_name, download_type,
                 media_kind, media_format, playlist_title, playlist_count, batch_id,
-                quarantine_path, postprocess_exit, postprocess_message, scheduled_at
+                quarantine_path, postprocess_exit, postprocess_message, scheduled_at, password_required
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19,
-                       ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)",
+                       ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29)",
             params![
                 record.id,
                 record.url,
@@ -1614,6 +1626,7 @@ impl Store {
                 record.postprocess_exit,
                 record.postprocess_message,
                 record.scheduled_at,
+                record.password_required as i64,
             ],
         )?;
         Ok(())
@@ -1879,7 +1892,7 @@ impl Store {
                     error_code, error_message, retry_count, priority, queue_name, download_type,
                     created_at, completed_at,
                     media_kind, media_format, playlist_title, playlist_count, batch_id,
-                    quarantine_path, postprocess_exit, postprocess_message, scheduled_at
+                    quarantine_path, postprocess_exit, postprocess_message, scheduled_at, password_required
              FROM downloads WHERE id = ?1",
         )?;
         let row = statement.query_row(params![id], row_to_record).optional()?;
@@ -1905,7 +1918,7 @@ impl Store {
                             error_code, error_message, retry_count, priority, queue_name, download_type,
                             created_at, completed_at,
                             media_kind, media_format, playlist_title, playlist_count, batch_id,
-                    quarantine_path, postprocess_exit, postprocess_message, scheduled_at
+                    quarantine_path, postprocess_exit, postprocess_message, scheduled_at, password_required
                      FROM downloads WHERE status = ?3 ORDER BY created_at DESC, rowid DESC LIMIT ?1 OFFSET ?2",
                 )?;
                 let mapped =
@@ -1921,7 +1934,7 @@ impl Store {
                             error_code, error_message, retry_count, priority, queue_name, download_type,
                             created_at, completed_at,
                             media_kind, media_format, playlist_title, playlist_count, batch_id,
-                    quarantine_path, postprocess_exit, postprocess_message, scheduled_at
+                    quarantine_path, postprocess_exit, postprocess_message, scheduled_at, password_required
                      FROM downloads ORDER BY created_at DESC, rowid DESC LIMIT ?1 OFFSET ?2",
                 )?;
                 let mapped = statement.query_map(params![limit, offset], row_to_record)?;
@@ -1946,7 +1959,7 @@ impl Store {
                     error_code, error_message, retry_count, priority, queue_name, download_type,
                     created_at, completed_at,
                     media_kind, media_format, playlist_title, playlist_count, batch_id,
-                    quarantine_path, postprocess_exit, postprocess_message, scheduled_at
+                    quarantine_path, postprocess_exit, postprocess_message, scheduled_at, password_required
              FROM downloads WHERE queue_name = ?1 AND status = 'pending'
              ORDER BY priority DESC, created_at ASC, rowid ASC LIMIT ?2",
         )?;
@@ -2054,6 +2067,16 @@ impl Store {
     /// The row is updated with the same struct; a task id that does not exist (a caller
     /// that records before inserting) keeps the in-memory entry only. A write that fails
     /// is logged and never aborts a task that already finished downloading.
+    /// Set or clear the extraction-password wait of a task (Fase 5, ítem 7).
+    pub fn set_password_required(&self, id: &str, required: bool) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE downloads SET password_required = ?2 WHERE id = ?1",
+            params![id, required as i64],
+        )?;
+        Ok(())
+    }
+
     pub fn record_postprocess(&self, id: &str, record: PostprocessRecord) {
         self.postprocess
             .lock()
@@ -2510,6 +2533,7 @@ fn row_to_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<DownloadRecord> {
         postprocess_exit: row.get::<_, Option<i64>>(27)?.map(|value| value as i32),
         postprocess_message: row.get(28)?,
         scheduled_at: row.get(29)?,
+        password_required: row.get::<_, i64>(30)? != 0,
     })
 }
 

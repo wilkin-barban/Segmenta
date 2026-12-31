@@ -20,8 +20,18 @@
 //!
 //! # The original
 //!
-//! The archive is removed only when the caller asked for it **and** the extraction
-//! succeeded. Every other path leaves the bytes in place.
+//! Extraction never removes the archive: it publishes the content and returns.
+//! What happens to the original afterwards is the daemon's decision (Fase 5,
+//! ítem 6): with `extract_remove_source` active it goes to the desktop trash
+//! through [`crate::trash`], never to a definitive delete.
+//!
+//! # Passwords
+//!
+//! Passwords arrive as a parameter (Fase 5, ítem 7): the manager builds the
+//! candidate list (environment first, then the MRU list of the secret store)
+//! and [`extract_with_candidates`] / [`check_archive_candidates`] try them in
+//! order until one opens the archive. Nothing in this module reads the
+//! environment for a password.
 
 use crate::postprocess::{run_process, DEFAULT_CAPTURE_LIMIT};
 use std::ffi::OsStr;
@@ -99,6 +109,12 @@ pub enum Extraction {
         /// Bounded, human-readable record.
         message: String,
     },
+    /// The archive is encrypted and no candidate password opened it: the task
+    /// waits for the user to supply one (`download.extract_password`).
+    PasswordRequired {
+        /// Bounded, human-readable record.
+        message: String,
+    },
 }
 
 impl Extraction {
@@ -109,6 +125,7 @@ impl Extraction {
             Extraction::Unavailable { message }
             | Extraction::Rejected { message }
             | Extraction::Succeeded { message }
+            | Extraction::PasswordRequired { message }
             | Extraction::Failed { message } => Some(message),
         }
     }
@@ -172,30 +189,35 @@ impl Tool {
         password: Option<&str>,
     ) -> Vec<String> {
         let binary = binary.to_string_lossy().into_owned();
-        let mut arguments = match self {
-            Tool::SevenZip => vec![
-                binary,
-                "x".to_string(),
-                "-y".to_string(),
-                format!("-o{}", staging.to_string_lossy()),
-                archive.to_string_lossy().into_owned(),
-            ],
-            Tool::Unzip => vec![
-                binary,
-                "-o".to_string(),
-                "-q".to_string(),
-                archive.to_string_lossy().into_owned(),
-                "-d".to_string(),
-                staging.to_string_lossy().into_owned(),
-            ],
-        };
-        if let Some(password) = password {
-            arguments.push(match self {
-                Tool::SevenZip => format!("-p{password}"),
-                Tool::Unzip => format!("-P{password}"),
-            });
+        // The password switch goes with the options, before the archive name:
+        // `unzip` treats anything after the archive (and its `-d` directory)
+        // as an entry pattern, so a trailing `-P` silently matched nothing
+        // and an encrypted zip never opened through the fallback tool.
+        match self {
+            Tool::SevenZip => {
+                let mut arguments = vec![
+                    binary,
+                    "x".to_string(),
+                    "-y".to_string(),
+                    format!("-o{}", staging.to_string_lossy()),
+                ];
+                if let Some(password) = password {
+                    arguments.push(format!("-p{password}"));
+                }
+                arguments.push(archive.to_string_lossy().into_owned());
+                arguments
+            }
+            Tool::Unzip => {
+                let mut arguments = vec![binary, "-o".to_string(), "-q".to_string()];
+                if let Some(password) = password {
+                    arguments.push(format!("-P{password}"));
+                }
+                arguments.push(archive.to_string_lossy().into_owned());
+                arguments.push("-d".to_string());
+                arguments.push(staging.to_string_lossy().into_owned());
+                arguments
+            }
         }
-        arguments
     }
 
     /// Whether one line of the listing names an entry, and its name.
@@ -210,16 +232,52 @@ impl Tool {
     }
 }
 
-/// Extract `archive` next to itself, honouring `keep_source`.
+/// Extract `archive` next to itself with one optional password.
+///
+/// The source archive is never removed here (see the module docs).
 ///
 /// `search` is the list of directories scanned for the tool; the daemon passes its own
 /// `engine_search_path`, tests pass a temporary directory holding a stub.
-pub fn extract(
+pub fn extract(archive: &Path, password: Option<&str>, search: &[PathBuf]) -> Extraction {
+    extract_once(archive, password, search)
+}
+
+/// Extract `archive`, trying the candidate passwords in order until one opens it.
+///
+/// Returns the outcome and, when a candidate opened an encrypted archive, the
+/// index of that candidate in `candidates` (the caller reorders its MRU list
+/// with it). An unencrypted archive is extracted without any password and
+/// reports `None`.
+pub fn extract_with_candidates(
     archive: &Path,
-    keep_source: bool,
-    password: Option<&str>,
+    candidates: &[&str],
     search: &[PathBuf],
-) -> Extraction {
+) -> (Extraction, Option<usize>) {
+    if !is_archive(archive) {
+        return (Extraction::Skipped, None);
+    }
+    if archive_is_encrypted(archive) {
+        for (index, candidate) in candidates.iter().enumerate() {
+            let outcome = extract_once(archive, Some(candidate), search);
+            if matches!(outcome, Extraction::Succeeded { .. }) {
+                return (outcome, Some(index));
+            }
+        }
+        return (
+            Extraction::PasswordRequired {
+                message: format!(
+                    "archive `{}` is encrypted and no known password opens it",
+                    name_of(archive)
+                ),
+            },
+            None,
+        );
+    }
+    (extract_once(archive, None, search), None)
+}
+
+/// One extraction attempt with exactly the given password.
+fn extract_once(archive: &Path, password: Option<&str>, search: &[PathBuf]) -> Extraction {
     if !is_archive(archive) {
         return Extraction::Skipped;
     }
@@ -291,9 +349,6 @@ pub fn extract(
         Ok(count) => count,
         Err(message) => return Extraction::Rejected { message },
     };
-    if !keep_source {
-        let _ = std::fs::remove_file(archive);
-    }
     Extraction::Succeeded {
         message: format!(
             "extracted {published} entr{} from `{}`",
@@ -336,6 +391,138 @@ pub fn check_archive(archive: &Path, password: Option<&str>, search: &[PathBuf])
     } else {
         check_seven_zip(archive, password, search)
     }
+}
+
+/// Verify an archive against the candidate passwords, in order.
+///
+/// Returns the integrity and, when a candidate opened an encrypted archive,
+/// its index in `candidates`. An unencrypted archive is checked without a
+/// password. When no candidate opens an encrypted archive the result is
+/// `Unsupported` (the password is missing or wrong, the bytes are unreadable
+/// either way), unless a candidate proved the archive corrupted.
+pub fn check_archive_candidates(
+    archive: &Path,
+    candidates: &[&str],
+    search: &[PathBuf],
+) -> (Integrity, Option<usize>) {
+    if !archive_is_encrypted(archive) {
+        return (check_archive(archive, None, search), None);
+    }
+    let mut corrupted: Option<Integrity> = None;
+    for (index, candidate) in candidates.iter().enumerate() {
+        match check_archive(archive, Some(candidate), search) {
+            Integrity::Ok => return (Integrity::Ok, Some(index)),
+            other @ Integrity::Corrupted { .. } => {
+                corrupted = corrupted.or(Some(other));
+            }
+            _ => {}
+        }
+    }
+    (corrupted.unwrap_or(Integrity::Unsupported), None)
+}
+
+/// Whether the archive's entries are encrypted.
+///
+/// Only ZIP is probed directly: the general-purpose flag bit 0 of any central
+/// directory record (or local header, for archives written in one pass) marks
+/// encryption. Other formats report `false`: their tools fail the check with
+/// `Unsupported` when a password is missing, which the callers already treat
+/// as "cannot open".
+pub fn archive_is_encrypted(archive: &Path) -> bool {
+    let is_zip = archive
+        .extension()
+        .and_then(OsStr::to_str)
+        .map(|ext| ext.eq_ignore_ascii_case("zip"))
+        .unwrap_or(false);
+    if !is_zip {
+        return false;
+    }
+    let Ok(bytes) = std::fs::read(archive) else {
+        return false;
+    };
+    // Central directory record: PK\x01\x02, flags at +8. Local header:
+    // PK\x03\x04, flags at +6.
+    let mut i = 0usize;
+    while i + 4 <= bytes.len() {
+        let sig = &bytes[i..i + 4];
+        let flags_at = if sig == [0x50, 0x4b, 0x01, 0x02] {
+            Some(i + 8)
+        } else if sig == [0x50, 0x4b, 0x03, 0x04] {
+            Some(i + 6)
+        } else {
+            None
+        };
+        if let Some(at) = flags_at {
+            if at + 2 <= bytes.len() {
+                let flags = u16::from_le_bytes([bytes[at], bytes[at + 1]]);
+                if flags & 0x0001 != 0 {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Alias of the extraction password MRU list in the secret store.
+pub const PASSWORDS_ALIAS: &str = "extract/passwords";
+
+/// Maximum number of remembered extraction passwords.
+pub const PASSWORDS_LIMIT: usize = 10;
+
+/// The MRU password list, most recent first. A missing or unreadable alias is
+/// an empty list: a broken keyring must not block an unencrypted extraction.
+pub fn load_extract_passwords(store: &dyn crate::secrets::SecretStore) -> Vec<String> {
+    let Ok(Some(raw)) = store.lookup(PASSWORDS_ALIAS) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<String>>(&raw).unwrap_or_default()
+}
+
+fn save_extract_passwords(
+    store: &dyn crate::secrets::SecretStore,
+    passwords: &[String],
+) -> Result<(), crate::secrets::SecretError> {
+    let raw = serde_json::to_string(&passwords).unwrap_or_else(|_| "[]".to_string());
+    store.store(PASSWORDS_ALIAS, &raw)
+}
+
+/// Remember `password` at the front of the MRU list (deduplicated, capped).
+///
+/// Only the manager calls this, and only for a password the user typed in the
+/// dialog that actually opened the archive, or to reorder one that did.
+pub fn record_extract_password(
+    store: &dyn crate::secrets::SecretStore,
+    password: &str,
+) -> Result<(), crate::secrets::SecretError> {
+    if password.is_empty() {
+        return Ok(());
+    }
+    let mut list = load_extract_passwords(store);
+    list.retain(|entry| entry != password);
+    list.insert(0, password.to_string());
+    list.truncate(PASSWORDS_LIMIT);
+    save_extract_passwords(store, &list)
+}
+
+/// Move an already-remembered password to the front after it opened an
+/// archive. A password that is not in the list is *not* added: only the
+/// dialog introduces new passwords (S5 rule).
+pub fn touch_extract_password(
+    store: &dyn crate::secrets::SecretStore,
+    password: &str,
+) -> Result<(), crate::secrets::SecretError> {
+    let mut list = load_extract_passwords(store);
+    let Some(position) = list.iter().position(|entry| entry == password) else {
+        return Ok(());
+    };
+    if position == 0 {
+        return Ok(());
+    }
+    let entry = list.remove(position);
+    list.insert(0, entry);
+    save_extract_passwords(store, &list)
 }
 
 fn check_zip(archive: &Path, password: Option<&str>) -> Integrity {
@@ -398,7 +585,10 @@ fn check_zip(archive: &Path, password: Option<&str>) -> Integrity {
 /// `local header offset + 30 + filename_len + extra_len ..= local header offset + 30 + filename_len + extra_len + compressed_size - 1`
 /// and returns the spans of the entries whose CRC check fails. An entry that cannot be
 /// read at all is reported, not skipped.
-pub fn zip_corrupted_ranges(path: &Path) -> Result<Vec<(u64, u64)>, ExtractError> {
+pub fn zip_corrupted_ranges(
+    path: &Path,
+    password: Option<&str>,
+) -> Result<Vec<(u64, u64)>, ExtractError> {
     let file = std::fs::File::open(path)?;
     let mut zip = match zip::ZipArchive::new(file) {
         Ok(zip) => zip,
@@ -413,14 +603,10 @@ pub fn zip_corrupted_ranges(path: &Path) -> Result<Vec<(u64, u64)>, ExtractError
         }
     };
 
-    let password = std::env::var("SEGMENTA_EXTRACT_PASSWORD")
-        .ok()
-        .filter(|v| !v.is_empty());
-
     let mut ranges = Vec::new();
 
     for i in 0..zip.len() {
-        let mut entry = match password.as_deref() {
+        let mut entry = match password {
             Some(pass) => match zip.by_index_decrypt(i, pass.as_bytes()) {
                 Ok(Ok(file)) => file,
                 Ok(Err(_invalid_password)) => {

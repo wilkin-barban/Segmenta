@@ -2121,3 +2121,79 @@ fn the_rss_panel_shows_the_persisted_error_of_a_feed() {
         window.close_rss_dialog();
     });
 }
+
+#[test]
+fn extract_password_dialog_sends_the_password_and_shows_daemon_errors() {
+    run_gui("extract_password_dialog", || {
+        let app = app("io.github.wilkin.Segmenta.TestExtractPassword");
+        let mut row = download_row("task-enc", "completed", 1);
+        row["password_required"] = json!(true);
+        row["filename"] = json!("pack.zip");
+        let fake = DemoClient::with_downloads(vec![row]);
+        let window = window_with(&app, &fake);
+        assert!(pump_until(
+            || window.rows().len() == 1,
+            Duration::from_secs(5)
+        ));
+        assert!(window.rows()[0].password_required);
+
+        assert!(window.click_task("task-enc"), "task-enc is not selectable");
+        assert!(
+            pump_until(
+                || window.detail_extract_password_visible() == Some(true),
+                Duration::from_secs(5)
+            ),
+            "the waiting task must show the extraction-password action"
+        );
+
+        assert!(window.click_detail_extract_password());
+        assert!(
+            pump_until(
+                || window.extract_password_dialog_open(),
+                Duration::from_secs(5)
+            ),
+            "the password dialog must open"
+        );
+
+        // A wrong password: the daemon's error stays inside the dialog.
+        assert!(window.set_extract_password_text("wrong"));
+        assert!(window.accept_extract_password());
+        assert!(
+            pump_until(
+                || window
+                    .extract_password_error()
+                    .is_some_and(|e| !e.is_empty()),
+                Duration::from_secs(5)
+            ),
+            "the daemon error must be shown in the dialog"
+        );
+        assert!(
+            window.extract_password_dialog_open(),
+            "the dialog stays open after a wrong password"
+        );
+
+        // The right password: the RPC carries it, the dialog closes and the
+        // detail action disappears with the reloaded list.
+        assert!(window.set_extract_password_text("secreto1"));
+        assert!(window.accept_extract_password());
+        assert!(
+            pump_until(
+                || !window.extract_password_dialog_open(),
+                Duration::from_secs(5)
+            ),
+            "the dialog closes on success"
+        );
+        let calls = fake.calls_to("download.extract_password");
+        assert_eq!(calls.len(), 2, "calls: {calls:?}");
+        assert_eq!(calls[0]["password"], "wrong");
+        assert_eq!(calls[1]["password"], "secreto1");
+        assert_eq!(calls[1]["task_id"], "task-enc");
+        assert!(
+            pump_until(
+                || window.detail_extract_password_visible() == Some(false),
+                Duration::from_secs(5)
+            ),
+            "the action hides once the wait is cleared"
+        );
+    });
+}

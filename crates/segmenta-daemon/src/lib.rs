@@ -26,6 +26,7 @@ pub mod secrets;
 pub mod store;
 pub mod stream_media;
 pub mod torrent;
+pub mod trash;
 pub mod vpn_relay;
 pub mod ziprepair;
 

@@ -143,6 +143,7 @@ struct Inner {
     /// It stays open while the request is in flight, so the user never sees the
     /// destructive action close before its result is known.
     batch_dialog: RefCell<Option<BatchDialog>>,
+    extract_password_dialog: RefCell<Option<ExtractPasswordDialog>>,
     /// Ids checked in multi-selection mode, kept by task id so a refresh that keeps
     /// the same tasks keeps the selection.
     selected: RefCell<BTreeSet<String>>,
@@ -185,6 +186,8 @@ enum Pending {
     Delete(String),
     /// `download.keep`: the partial file becomes the final file.
     Keep(String),
+    /// `download.extract_password` from the detail page dialog.
+    ExtractPassword(String),
     /// `package.assign` from the detail page.
     Assign(String),
     /// `download.clean_completed`: only `completed` rows, never a file.
@@ -213,6 +216,19 @@ enum BatchKind {
 }
 
 /// Widgets of the batch confirmation dialog.
+/// The extraction-password dialog of one task (Fase 5, item 7): a hidden
+/// password field like the site-login one, and the daemon's error shown in
+/// place so the user can retry without losing the dialog.
+struct ExtractPasswordDialog {
+    dialog: adw::Dialog,
+    entry: gtk::PasswordEntry,
+    error: gtk::Label,
+    accept: gtk::Button,
+    cancel: gtk::Button,
+    task_id: String,
+    waiting: Cell<bool>,
+}
+
 struct BatchDialog {
     dialog: adw::Dialog,
     body: gtk::Label,
@@ -248,6 +264,7 @@ struct DetailPage {
     cancel: gtk::Button,
     delete: gtk::Button,
     keep: gtk::Button,
+    extract_password: gtk::Button,
     open_folder: gtk::Button,
     /// Package membership editor (Fase 3): position 0 is "no package".
     package_dropdown: gtk::DropDown,
@@ -351,6 +368,7 @@ impl SegmentaWindow {
             add_dialog: RefCell::new(None),
             confirm_dialog: RefCell::new(None),
             batch_dialog: RefCell::new(None),
+            extract_password_dialog: RefCell::new(None),
             selected: RefCell::new(BTreeSet::new()),
             multi_select: Cell::new(false),
             clean_action,
@@ -537,6 +555,60 @@ impl SegmentaWindow {
         let mut bars = Vec::new();
         collect_indeterminate_bars(self.0.list_view.upcast_ref::<gtk::Widget>(), &mut bars);
         !bars.is_empty()
+    }
+
+    /// Whether the detail page shows the extraction-password action.
+    pub fn detail_extract_password_visible(&self) -> Option<bool> {
+        self.0
+            .detail
+            .borrow()
+            .as_ref()
+            .map(|detail| detail.extract_password.is_visible())
+    }
+
+    /// Click the detail page's extraction-password action.
+    pub fn click_detail_extract_password(&self) -> bool {
+        let Some(detail) = self
+            .0
+            .detail
+            .borrow()
+            .as_ref()
+            .map(|d| d.extract_password.clone())
+        else {
+            return false;
+        };
+        detail.emit_clicked();
+        true
+    }
+
+    /// Whether the extraction-password dialog is open.
+    pub fn extract_password_dialog_open(&self) -> bool {
+        self.0.extract_password_dialog.borrow().is_some()
+    }
+
+    /// Type into the extraction-password dialog's hidden field.
+    pub fn set_extract_password_text(&self, text: &str) -> bool {
+        let binding = self.0.extract_password_dialog.borrow();
+        let Some(dialog) = binding.as_ref() else {
+            return false;
+        };
+        dialog.entry.set_text(text);
+        true
+    }
+
+    /// Accept the extraction-password dialog.
+    pub fn accept_extract_password(&self) -> bool {
+        self.0.accept_extract_password_dialog()
+    }
+
+    /// The error currently shown inside the extraction-password dialog.
+    pub fn extract_password_error(&self) -> Option<String> {
+        self.0
+            .extract_password_dialog
+            .borrow()
+            .as_ref()
+            .filter(|dialog| dialog.error.is_visible())
+            .map(|dialog| dialog.error.label().to_string())
     }
 
     /// Number of blocks the detail segment bar is painting.
@@ -2740,6 +2812,23 @@ impl Inner {
                 }
                 Err(err) => self.toast(&err.ui_message()),
             },
+            Pending::ExtractPassword(task_id) => match result {
+                Ok(_) => {
+                    self.close_extract_password_dialog();
+                    self.toast(tr(locale(), Msg::ExtractPasswordDone));
+                    if self
+                        .detail
+                        .borrow()
+                        .as_ref()
+                        .map(|detail| detail.task_id == task_id)
+                        .unwrap_or(false)
+                    {
+                        self.update_detail();
+                    }
+                    self.reload_all();
+                }
+                Err(err) => self.fail_extract_password_dialog(&err.ui_message()),
+            },
             Pending::Keep(task_id) | Pending::Assign(task_id) => match result {
                 Ok(_) => {
                     if self
@@ -3433,11 +3522,21 @@ impl Inner {
         let delete = gtk::Button::with_label("Eliminar");
         delete.add_css_class("destructive-action");
         let keep = gtk::Button::with_label(tr(locale(), Msg::KeepPartial));
+        let extract_password = gtk::Button::with_label(tr(locale(), Msg::ExtractPasswordAction));
+        extract_password.set_visible(item.password_required);
         let open_folder = gtk::Button::with_label("Abrir carpeta");
 
         let actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         actions.set_margin_top(6);
-        for button in [&pause, &resume, &cancel, &delete, &keep, &open_folder] {
+        for button in [
+            &pause,
+            &resume,
+            &cancel,
+            &delete,
+            &keep,
+            &extract_password,
+            &open_folder,
+        ] {
             actions.append(button);
         }
 
@@ -3487,6 +3586,7 @@ impl Inner {
             cancel,
             delete,
             keep,
+            extract_password,
             open_folder,
             package_dropdown,
             package_ids,
@@ -3577,6 +3677,14 @@ impl Inner {
                     json!({ "task_id": button_task }),
                     Pending::Keep(button_task.clone()),
                 );
+            }
+        });
+
+        let button_handle = handle.clone();
+        let button_task = task_id.clone();
+        detail.extract_password.connect_clicked(move |_| {
+            if let Some(inner) = button_handle.upgrade() {
+                inner.present_extract_password_dialog(&button_task);
             }
         });
 
@@ -3907,6 +4015,169 @@ impl Inner {
             )),
             BatchKind::DeleteSelection { task_ids, summary },
         );
+    }
+
+    /// Open the extraction-password dialog for one waiting task.
+    fn present_extract_password_dialog(self: &Rc<Self>, task_id: &str) {
+        self.close_extract_password_dialog();
+        let heading = tr(locale(), Msg::ExtractPasswordTitle);
+        let dialog = adw::Dialog::builder()
+            .title(heading)
+            .content_width(460)
+            .follows_content_size(true)
+            .build();
+
+        let header = adw::HeaderBar::new();
+        let cancel = gtk::Button::with_label(tr(locale(), Msg::Cancel));
+        header.pack_start(&cancel);
+        let accept = gtk::Button::with_label(tr(locale(), Msg::ExtractPasswordAccept));
+        accept.add_css_class("suggested-action");
+        header.pack_end(&accept);
+
+        let content = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        content.set_margin_top(12);
+        content.set_margin_bottom(18);
+        content.set_margin_start(18);
+        content.set_margin_end(18);
+
+        let title = gtk::Label::new(Some(heading));
+        title.set_xalign(0.0);
+        title.set_wrap(true);
+        title.add_css_class("title-4");
+        let body_label = gtk::Label::new(Some(tr(locale(), Msg::ExtractPasswordBody)));
+        body_label.set_xalign(0.0);
+        body_label.set_wrap(true);
+        content.append(&title);
+        content.append(&body_label);
+
+        // Hidden field, like the site-login password entry in Preferences.
+        let entry = gtk::PasswordEntry::builder()
+            .placeholder_text(tr(locale(), Msg::ExtractPasswordField))
+            .show_peek_icon(true)
+            .build();
+        content.append(&entry);
+
+        let error = gtk::Label::new(None);
+        error.set_xalign(0.0);
+        error.set_wrap(true);
+        error.set_selectable(true);
+        error.add_css_class("error");
+        error.set_visible(false);
+        content.append(&error);
+
+        let toolbar = adw::ToolbarView::new();
+        toolbar.add_top_bar(&header);
+        toolbar.set_content(Some(&content));
+        dialog.set_child(Some(&toolbar));
+
+        let handle = Rc::downgrade(self);
+        cancel.connect_clicked(move |_| {
+            if let Some(inner) = handle.upgrade() {
+                inner.dismiss_extract_password_dialog();
+            }
+        });
+        let handle = Rc::downgrade(self);
+        accept.connect_clicked(move |_| {
+            if let Some(inner) = handle.upgrade() {
+                inner.accept_extract_password_dialog();
+            }
+        });
+        let handle = Rc::downgrade(self);
+        entry.connect_activate(move |_| {
+            if let Some(inner) = handle.upgrade() {
+                inner.accept_extract_password_dialog();
+            }
+        });
+        let handle = Rc::downgrade(self);
+        dialog.connect_closed(move |_| {
+            if let Some(inner) = handle.upgrade() {
+                inner.extract_password_dialog.borrow_mut().take();
+            }
+        });
+
+        *self.extract_password_dialog.borrow_mut() = Some(ExtractPasswordDialog {
+            dialog: dialog.clone(),
+            entry,
+            error,
+            accept,
+            cancel,
+            task_id: task_id.to_string(),
+            waiting: Cell::new(false),
+        });
+        dialog.present(Some(&self.window));
+    }
+
+    /// Send the typed password to the daemon (`download.extract_password`).
+    fn accept_extract_password_dialog(self: &Rc<Self>) -> bool {
+        let (task_id, password) = {
+            let open = self.extract_password_dialog.borrow();
+            let Some(dialog) = open.as_ref() else {
+                return false;
+            };
+            if dialog.waiting.get() {
+                return false;
+            }
+            (dialog.task_id.clone(), dialog.entry.text().to_string())
+        };
+        if password.is_empty() {
+            return false;
+        }
+        if let Some(dialog) = self.extract_password_dialog.borrow().as_ref() {
+            dialog.waiting.set(true);
+            dialog.dialog.set_can_close(false);
+            dialog.accept.set_sensitive(false);
+            dialog.cancel.set_sensitive(false);
+            dialog.entry.set_sensitive(false);
+            dialog
+                .accept
+                .set_label(tr(locale(), Msg::ExtractPasswordExtracting));
+        }
+        self.request(
+            "download.extract_password",
+            json!({ "task_id": task_id, "password": password }),
+            Pending::ExtractPassword(task_id.clone()),
+        );
+        true
+    }
+
+    fn dismiss_extract_password_dialog(&self) {
+        let taken = self.extract_password_dialog.borrow_mut().take();
+        let Some(dialog) = taken else {
+            return;
+        };
+        if dialog.waiting.get() {
+            *self.extract_password_dialog.borrow_mut() = Some(dialog);
+            return;
+        }
+        dialog.dialog.close();
+    }
+
+    fn close_extract_password_dialog(&self) {
+        let taken = self.extract_password_dialog.borrow_mut().take();
+        let Some(dialog) = taken else {
+            return;
+        };
+        dialog.waiting.set(false);
+        dialog.dialog.set_can_close(true);
+        dialog.accept.set_sensitive(true);
+        dialog.dialog.close();
+    }
+
+    /// Keep the dialog open on a daemon error so it is readable and retryable.
+    fn fail_extract_password_dialog(&self, message: &str) {
+        if let Some(dialog) = self.extract_password_dialog.borrow().as_ref() {
+            dialog.error.set_label(message);
+            dialog.error.set_visible(true);
+            dialog.waiting.set(false);
+            dialog.dialog.set_can_close(true);
+            dialog.accept.set_sensitive(true);
+            dialog.cancel.set_sensitive(true);
+            dialog.entry.set_sensitive(true);
+            dialog
+                .accept
+                .set_label(tr(locale(), Msg::ExtractPasswordAccept));
+        }
+        self.toast(message);
     }
 
     fn present_batch_dialog(
@@ -4254,6 +4525,7 @@ fn update_detail_widgets(detail: &DetailPage, item: &DownloadItem) {
     detail.cancel.set_visible(item.status.can_cancel());
     detail.delete.set_visible(item.status.can_delete());
     detail.keep.set_visible(item.status.can_keep());
+    detail.extract_password.set_visible(item.password_required);
     detail.open_folder.set_visible(!item.final_path.is_empty());
     if let Some(position) = detail
         .package_ids
