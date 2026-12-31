@@ -54,6 +54,128 @@ pub struct Form {
     pub schedule_hint: gtk::Label,
     pub error: gtk::Label,
     pub add_button: gtk::Button,
+    /// Torrent file selection (Fase 5, item 8): the group that lists the
+    /// probed files, one checkable row per file.
+    pub torrent_group: adw::PreferencesGroup,
+    pub torrent_list: gtk::ListBox,
+    pub torrent_checks: Rc<RefCell<Vec<gtk::CheckButton>>>,
+    /// The last `torrent.probe` answer for `torrent_probe_url`, if any.
+    pub torrent_probe: Rc<RefCell<Option<Value>>>,
+    pub torrent_probe_url: Rc<RefCell<String>>,
+}
+
+/// One file of a probed torrent, as the selection list paints it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TorrentFileChoice {
+    pub index: u32,
+    pub path: String,
+    pub length: u64,
+    pub exists: bool,
+    pub owned: bool,
+}
+
+/// The files of one `torrent.probe` answer, in probe order.
+pub fn torrent_choices(probe: &Value) -> Vec<TorrentFileChoice> {
+    probe["files"]
+        .as_array()
+        .map(|files| {
+            files
+                .iter()
+                .enumerate()
+                .map(|(position, file)| TorrentFileChoice {
+                    index: file["index"].as_u64().unwrap_or(position as u64) as u32,
+                    path: file["path"].as_str().unwrap_or_default().to_string(),
+                    length: file["length"].as_u64().unwrap_or(0),
+                    exists: file["exists"].as_bool().unwrap_or(false),
+                    owned: file["owned"].as_bool().unwrap_or(false),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The collisions among the selected files: paths that exist in the
+/// destination and do not belong to Segmenta (Fase 5, item 9).
+pub fn selected_collisions(choices: &[TorrentFileChoice], selected: &[bool]) -> Vec<String> {
+    choices
+        .iter()
+        .zip(selected.iter())
+        .filter(|(choice, picked)| **picked && choice.exists && !choice.owned)
+        .map(|(choice, _)| choice.path.clone())
+        .collect()
+}
+
+impl Form {
+    /// Paint the files of a fresh probe: one row per file, every check on,
+    /// the size next to the path and a visible warning on the files that
+    /// exist and are not Segmenta's.
+    pub fn set_torrent_probe(&self, url: &str, probe: &Value) {
+        *self.torrent_probe.borrow_mut() = Some(probe.clone());
+        *self.torrent_probe_url.borrow_mut() = url.to_string();
+        let mut checks = self.torrent_checks.borrow_mut();
+        checks.clear();
+        while let Some(child) = self.torrent_list.first_child() {
+            self.torrent_list.remove(&child);
+        }
+        for choice in torrent_choices(probe) {
+            let check = gtk::CheckButton::builder().active(true).build();
+            let row = adw::ActionRow::builder()
+                .title(&choice.path)
+                .activatable_widget(&check)
+                .build();
+            let mut subtitle = crate::model::format_bytes(choice.length);
+            if choice.exists && !choice.owned {
+                subtitle = format!("{subtitle} · {}", tr(locale(), Msg::TorrentFileForeign));
+                row.add_suffix(&gtk::Image::from_icon_name("dialog-warning-symbolic"));
+            }
+            row.set_subtitle(&subtitle);
+            row.add_prefix(&check);
+            checks.push(check);
+            self.torrent_list.append(&row);
+        }
+        self.torrent_group.set_visible(!checks.is_empty());
+    }
+
+    /// Forget the probe (the URL or the destination changed).
+    pub fn clear_torrent_probe(&self) {
+        *self.torrent_probe.borrow_mut() = None;
+        self.torrent_probe_url.borrow_mut().clear();
+        self.torrent_checks.borrow_mut().clear();
+        while let Some(child) = self.torrent_list.first_child() {
+            self.torrent_list.remove(&child);
+        }
+        self.torrent_group.set_visible(false);
+    }
+
+    /// The selection state of the painted checks, in probe order.
+    pub fn torrent_selected(&self) -> Vec<bool> {
+        self.torrent_checks
+            .borrow()
+            .iter()
+            .map(|check| check.is_active())
+            .collect()
+    }
+
+    /// The `files[]` the add sends: the probed files with `selected: false`
+    /// on the unchecked ones. `None` when there is no probe to take them from.
+    pub fn torrent_files_params(&self) -> Option<Value> {
+        let probe = self.torrent_probe.borrow();
+        let probe = probe.as_ref()?;
+        let selected = self.torrent_selected();
+        let files: Vec<Value> = torrent_choices(probe)
+            .iter()
+            .zip(selected.iter())
+            .map(|(choice, picked)| {
+                json!({
+                    "index": choice.index,
+                    "path": choice.path,
+                    "length": choice.length,
+                    "selected": picked,
+                })
+            })
+            .collect();
+        Some(Value::Array(files))
+    }
 }
 
 /// Builds the form widgets and layout.
@@ -269,8 +391,21 @@ pub fn build_form(defaults: &AddDefaults) -> Form {
     group.add(&schedule_hint);
     group.add(&error);
 
+    // Torrent file selection: hidden until a probe paints its files.
+    let torrent_group = adw::PreferencesGroup::builder()
+        .title(tr(locale(), Msg::TorrentFilesTitle))
+        .description(tr(locale(), Msg::TorrentFilesHint))
+        .visible(false)
+        .build();
+    let torrent_list = gtk::ListBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
+        .css_classes(["boxed-list"])
+        .build();
+    torrent_group.add(&torrent_list);
+
     let page = adw::PreferencesPage::new();
     page.add(&group);
+    page.add(&torrent_group);
 
     let toolbar = adw::ToolbarView::new();
     toolbar.add_top_bar(&header);
@@ -298,6 +433,11 @@ pub fn build_form(defaults: &AddDefaults) -> Form {
         schedule_hint,
         error,
         add_button,
+        torrent_group,
+        torrent_list,
+        torrent_checks: Rc::new(RefCell::new(Vec::new())),
+        torrent_probe: Rc::new(RefCell::new(None)),
+        torrent_probe_url: Rc::new(RefCell::new(String::new())),
     }
 }
 
@@ -511,6 +651,18 @@ pub fn build_submit(form: &Form) -> (String, Value) {
             if !destination.trim().is_empty() {
                 params["destination_dir"] = Value::String(destination.to_string());
             }
+            // With a probe on screen, the add carries what the user saw and
+            // chose: the probed metadata plus the files with their selection.
+            if let Some(files) = form.torrent_files_params() {
+                if let Some(probe) = form.torrent_probe.borrow().as_ref() {
+                    for key in ["name", "info_hash", "total_bytes", "source_type"] {
+                        if let Some(value) = probe.get(key) {
+                            params[key] = value.clone();
+                        }
+                    }
+                }
+                params["files"] = files;
+            }
             ("torrent.add".to_string(), params)
         }
         AddKind::Gallery => ("gallery.add".to_string(), json!({ "url": url })),
@@ -549,6 +701,18 @@ pub fn present(
     form.kind.connect_selected_notify(move |_| sync());
     let sync = Rc::clone(&sync_kind);
     form.url.connect_changed(move |_| sync());
+    // A probed file list belongs to one URL: typing another drops it.
+    let probe_form = Rc::downgrade(&form);
+    form.url.connect_changed(move |row| {
+        let Some(form) = probe_form.upgrade() else {
+            return;
+        };
+        if *form.torrent_probe_url.borrow() != row.text().trim()
+            && form.torrent_probe.borrow().is_some()
+        {
+            form.clear_torrent_probe();
+        }
+    });
     sync_kind();
 
     // Clipboard prefill: only when `clip_monitor_enabled` is on and the text already
@@ -609,6 +773,8 @@ pub fn present(
                 let path = path.to_string_lossy().to_string();
                 *directory.borrow_mut() = path.clone();
                 form.destination.set_subtitle(&path);
+                // Exists/owned were probed against the previous folder.
+                form.clear_torrent_probe();
             },
         );
     });
@@ -707,7 +873,84 @@ fn resolve_through_debrid(client: &Arc<dyn Client>, params: &Value) -> Option<St
     debrid_link(client, url)
 }
 
+/// Ask the daemon for the file list of a `.torrent` and paint it in the
+/// form; the add itself waits for the next Start press.
+fn probe_torrent_files(form: &Rc<Form>, client: &Arc<dyn Client>, url: &str) {
+    form.error.set_visible(false);
+    form.add_button.set_sensitive(false);
+    let mut params = json!({ "url": url });
+    let destination = form.destination.subtitle().unwrap_or_default();
+    if !destination.trim().is_empty() {
+        params["destination_dir"] = Value::String(destination.to_string());
+    }
+    let bus = RequestBus::new();
+    bus.spawn(client, "torrent.probe", params);
+    let form = Rc::downgrade(form);
+    let url = url.to_string();
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    gtk::glib::timeout_add_local(Duration::from_millis(120), move || {
+        let Some(form) = form.upgrade() else {
+            return gtk::glib::ControlFlow::Break;
+        };
+        if let Some((_, result)) = bus.take().into_iter().next() {
+            match result {
+                Ok(value) => {
+                    form.set_torrent_probe(&url, &value);
+                    form.add_button.set_sensitive(true);
+                }
+                Err(err) => report_error(&form, &err),
+            }
+            return gtk::glib::ControlFlow::Break;
+        }
+        if std::time::Instant::now() >= deadline {
+            report_error(
+                &form,
+                &ClientError::Unavailable("el daemon no respondió a tiempo".to_string()),
+            );
+            return gtk::glib::ControlFlow::Break;
+        }
+        gtk::glib::ControlFlow::Continue
+    });
+}
+
+/// The confirmation dialog for foreign collisions: it lists the paths and
+/// only its accept response repeats the add with `overwrite_foreign: true`.
+fn confirm_foreign_overwrite(
+    form: &Rc<Form>,
+    client: Arc<dyn Client>,
+    on_added: Rc<dyn Fn(String)>,
+    collisions: &[String],
+) {
+    let body = tr(locale(), Msg::TorrentCollisionBody).replace("{files}", &collisions.join("\n"));
+    let alert = adw::AlertDialog::new(Some(tr(locale(), Msg::TorrentCollisionTitle)), Some(&body));
+    alert.add_response("cancel", tr(locale(), Msg::Cancel));
+    alert.add_response("overwrite", tr(locale(), Msg::TorrentOverwrite));
+    alert.set_response_appearance("overwrite", adw::ResponseAppearance::Destructive);
+    alert.set_default_response(Some("cancel"));
+    alert.set_close_response("cancel");
+    let parent = Rc::clone(form);
+    let inner = Rc::clone(form);
+    alert.choose(
+        Some(&parent.dialog),
+        None::<&gtk::gio::Cancellable>,
+        move |response| {
+            if response == "overwrite" {
+                submit_inner(&inner, client, on_added, true);
+            }
+        },
+    );
+}
+
 fn submit(form: &Rc<Form>, client: Arc<dyn Client>, on_added: Rc<dyn Fn(String)>) {
+    submit_inner(form, client, on_added, false);
+}
+
+fn submit_inner(
+    form: &Rc<Form>,
+    client: Arc<dyn Client>,
+    on_added: Rc<dyn Fn(String)>,
+    overwrite_foreign: bool,
+) {
     let url = form.url.text().trim().to_string();
     let kind = effective_kind(form.kind.selected(), &url);
     // A torrent may arrive as a magnet link; every other kind is an http(s) page.
@@ -720,7 +963,37 @@ fn submit(form: &Rc<Form>, client: Arc<dyn Client>, on_added: Rc<dyn Fn(String)>
         return;
     }
 
-    let (method, params) = build_submit(form);
+    // First phase of a `.torrent` add (Fase 5, item 8): probe it and paint
+    // the file selection; the user reviews it and starts again. Magnets have
+    // no file list at add time and skip the phase entirely.
+    if kind == AddKind::Torrent
+        && !url.starts_with("magnet:")
+        && *form.torrent_probe_url.borrow() != url
+    {
+        probe_torrent_files(form, &client, &url);
+        return;
+    }
+
+    // Strict ownership (item 9): collisions among the selected files ask
+    // first; only the confirmation repeats the add with
+    // `overwrite_foreign: true`.
+    if kind == AddKind::Torrent && !overwrite_foreign {
+        let collisions = form
+            .torrent_probe
+            .borrow()
+            .as_ref()
+            .map(|probe| selected_collisions(&torrent_choices(probe), &form.torrent_selected()))
+            .unwrap_or_default();
+        if !collisions.is_empty() {
+            confirm_foreign_overwrite(form, client, on_added, &collisions);
+            return;
+        }
+    }
+
+    let (method, mut params) = build_submit(form);
+    if overwrite_foreign {
+        params["overwrite_foreign"] = json!(true);
+    }
     let filename = params["filename"]
         .as_str()
         .map(str::to_string)
@@ -791,7 +1064,50 @@ fn report_error(form: &Form, error: &ClientError) {
 
 #[cfg(test)]
 mod tests {
-    use super::{effective_kind, should_prefill_from_clipboard, AddKind};
+    use super::{
+        effective_kind, selected_collisions, should_prefill_from_clipboard, torrent_choices,
+        AddKind,
+    };
+    use serde_json::json;
+
+    #[test]
+    fn torrent_choices_read_the_probe_shape() {
+        let probe = json!({
+            "files": [
+                { "index": 0, "path": "a.txt", "length": 5, "selected": true,
+                  "exists": true, "owned": true },
+                { "index": 1, "path": "b.txt", "length": 7, "selected": true,
+                  "exists": true, "owned": false },
+                { "index": 2, "path": "c.txt", "length": 3, "selected": true,
+                  "exists": false, "owned": false },
+            ],
+        });
+        let choices = torrent_choices(&probe);
+        assert_eq!(choices.len(), 3);
+        assert_eq!(choices[1].path, "b.txt");
+        assert_eq!(choices[1].length, 7);
+        assert!(choices[0].owned);
+        assert!(!choices[1].owned);
+    }
+
+    #[test]
+    fn collisions_only_count_selected_existing_foreign_files() {
+        let probe = json!({
+            "files": [
+                { "index": 0, "path": "own.txt", "length": 5, "exists": true, "owned": true },
+                { "index": 1, "path": "foreign.txt", "length": 7, "exists": true, "owned": false },
+                { "index": 2, "path": "skipped.txt", "length": 3, "exists": true, "owned": false },
+                { "index": 3, "path": "new.txt", "length": 3, "exists": false, "owned": false },
+            ],
+        });
+        let choices = torrent_choices(&probe);
+        // foreign.txt selected, skipped.txt not: only the first collides.
+        assert_eq!(
+            selected_collisions(&choices, &[true, true, false, true]),
+            vec!["foreign.txt".to_string()]
+        );
+        assert!(selected_collisions(&choices, &[true, false, false, true]).is_empty());
+    }
 
     #[test]
     fn a_magnet_or_torrent_url_is_always_a_torrent() {
