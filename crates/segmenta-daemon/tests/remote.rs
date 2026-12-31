@@ -119,15 +119,44 @@ impl Daemon {
         panic!("the remote API never answered with the token it just minted");
     }
 
+    /// The certificate the daemon generated in its own data directory.
+    ///
+    /// The client only ever *reads* it — exactly like a phone, which pins what the
+    /// daemon presents and could not generate the daemon's pair if it tried. Calling
+    /// `RemoteTls::ensure` here instead made the test a second generator racing the
+    /// daemon on the same directory, which is how the pinned handshake intermittently
+    /// failed with `BadSignature`: the pair on disk could end up mixed between the
+    /// daemon's generation and the test's. The daemon publishes the file atomically,
+    /// so a visible file is a complete one; this waits for it to appear.
+    fn daemon_cert_pem(&self) -> String {
+        // File name as written by `remote_tls` (`CERT_FILE`).
+        let cert_path = self
+            .dir
+            .path()
+            .join("data")
+            .join("segmenta")
+            .join("remote-cert.pem");
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            if let Ok(pem) = std::fs::read_to_string(&cert_path) {
+                if pem.contains("END CERTIFICATE") {
+                    return pem;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the daemon never wrote its certificate"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     fn http(&self, method: &str, path: &str, token: Option<&str>, body: &str) -> (u16, String) {
         // The daemon only serves HTTPS. The client pins the certificate the daemon wrote in
         // its own data directory: anything else would be trusting whatever answers.
-        let tls = segmenta_daemon::remote_tls::RemoteTls::ensure(
-            &self.dir.path().join("data").join("segmenta"),
-        )
-        .expect("the daemon generated a certificate");
+        let cert_pem = self.daemon_cert_pem();
         let mut roots = tokio_rustls::rustls::RootCertStore::empty();
-        for der in pem_certificates(tls.cert_pem()) {
+        for der in pem_certificates(&cert_pem) {
             roots
                 .add(tokio_rustls::rustls::pki_types::CertificateDer::from(der))
                 .unwrap();
