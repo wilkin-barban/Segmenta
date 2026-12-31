@@ -34,6 +34,7 @@ excepciones justificadas.
 | `download.delete` | gui | Detalle de la tarea y acciones de la lista. |
 | `download.delete_many` | gui | Modo de selección múltiple de la lista. |
 | `download.keep` | gui | Detalle de la tarea: «Conservar lo descargado» (Fase 3). |
+| `download.extract_password` | gui | Detalle de la tarea: «Contraseña de extracción…» con su diálogo (Fase 5, ítem 7). |
 | `download.list` | gui | La lista principal de descargas. |
 | `download.pause` | gui | Detalle de la tarea y acciones de la lista. |
 | `download.resume` | gui | Detalle de la tarea y acciones de la lista. |
