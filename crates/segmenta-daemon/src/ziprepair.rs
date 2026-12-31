@@ -138,9 +138,11 @@ pub async fn repair_archive(
     password: Option<&str>,
 ) -> Result<usize, RepairError> {
     let path_buf = path.to_path_buf();
-    let ranges = tokio::task::spawn_blocking(move || zip_corrupted_ranges(&path_buf))
-        .await
-        .map_err(|err| RepairError::Extract(ExtractError::Corrupted(err.to_string())))??;
+    let pass = password.map(str::to_string);
+    let ranges =
+        tokio::task::spawn_blocking(move || zip_corrupted_ranges(&path_buf, pass.as_deref()))
+            .await
+            .map_err(|err| RepairError::Extract(ExtractError::Corrupted(err.to_string())))??;
 
     if ranges.is_empty() {
         let p = path.to_path_buf();
