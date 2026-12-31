@@ -674,6 +674,14 @@ impl SegmentaWindow {
         }
         let panel = Rc::new(crate::rss_panel::RssPanel::build(&self.0.window));
         crate::rss_panel::reload(&panel, &self.0.client);
+        let me = self.clone();
+        panel
+            .edit_button
+            .connect_clicked(move |_| me.edit_selected_rss_feed());
+        let me = self.clone();
+        panel
+            .add_button
+            .connect_clicked(move |_| me.save_rss_form());
         panel.window.present();
         *self.0.rss_panel.borrow_mut() = Some(panel);
     }
@@ -763,6 +771,91 @@ impl SegmentaWindow {
             }
             Err(err) => {
                 panel.show_error(Some(&format!("No se pudo agregar: {}", err.ui_message())))
+            }
+        }
+    }
+
+    /// Load the selected subscription into the form to edit it.
+    pub fn edit_selected_rss_feed(&self) {
+        let Some(panel) = self.0.rss_panel.borrow().as_ref().cloned() else {
+            return;
+        };
+        let index = panel
+            .list
+            .selected_row()
+            .map(|row| row.index())
+            .unwrap_or(-1);
+        if index < 0 {
+            return;
+        }
+        let Some(row) = panel.rows.borrow().get(index as usize).cloned() else {
+            return;
+        };
+        panel.preload(&row);
+    }
+
+    /// What the RSS form currently holds, when the panel is open:
+    /// (name, url, filter, destination, interval).
+    pub fn rss_form_values(&self) -> Option<(String, String, String, String, String)> {
+        self.0
+            .rss_panel
+            .borrow()
+            .as_ref()
+            .map(|panel| panel.form_values())
+    }
+
+    /// Press the form's button: save the edit in course, or add a new
+    /// subscription when the form is not editing any feed.
+    pub fn save_rss_form(&self) {
+        let Some(values) = self.rss_form_values() else {
+            return;
+        };
+        let editing = self
+            .0
+            .rss_panel
+            .borrow()
+            .as_ref()
+            .and_then(|panel| panel.editing_id());
+        match editing {
+            Some(_) => {
+                let interval = values.4.trim().parse::<u32>().ok();
+                self.update_rss_feed(&values.0, &values.1, &values.2, &values.3, interval);
+            }
+            None => self.add_rss_feed(&values.0, &values.1, &values.2, &values.3),
+        }
+    }
+
+    /// Save the edited subscription through `rss.feed.update`.
+    pub fn update_rss_feed(
+        &self,
+        name: &str,
+        url: &str,
+        filter: &str,
+        destination: &str,
+        interval_minutes: Option<u32>,
+    ) {
+        let Some(panel) = self.0.rss_panel.borrow().as_ref().cloned() else {
+            return;
+        };
+        let Some(feed_id) = panel.editing_id() else {
+            return;
+        };
+        let params = json!({
+            "feed_id": feed_id,
+            "url": url,
+            "name": name,
+            "filter": filter,
+            "destination": destination,
+            "interval_minutes": interval_minutes,
+        });
+        match self.0.client.request("rss.feed.update", params) {
+            Ok(_) => {
+                panel.show_error(None);
+                panel.clear_editing();
+                crate::rss_panel::reload(&panel, &self.0.client);
+            }
+            Err(err) => {
+                panel.show_error(Some(&format!("No se pudo guardar: {}", err.ui_message())))
             }
         }
     }

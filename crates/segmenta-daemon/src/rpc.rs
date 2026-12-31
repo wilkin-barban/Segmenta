@@ -573,6 +573,28 @@ pub struct RssFeedAddParams {
     pub interval_minutes: Option<u32>,
 }
 
+/// Parameters of `rss.feed.update`: the editable fields of one feed, with
+/// the same shape and defaults as `rss.feed.add`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct RssFeedUpdateParams {
+    /// Feed to rewrite.
+    pub feed_id: String,
+    /// Feed URL.
+    pub url: String,
+    /// Display name; keeps the current one when absent or empty.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Only items whose title matches are imported.
+    #[serde(default)]
+    pub filter: Option<String>,
+    /// Destination directory; keeps the current one when absent or empty.
+    #[serde(default)]
+    pub destination: Option<String>,
+    /// Minutes between polls; keeps the current one when absent.
+    #[serde(default)]
+    pub interval_minutes: Option<u32>,
+}
+
 /// Parameters of `rss.check_now`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct RssCheckParams {

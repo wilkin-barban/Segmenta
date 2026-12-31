@@ -201,6 +201,14 @@ pub fn matches_filter(filter: Option<&str>, item: &RssItem) -> bool {
     }
 }
 
+/// Whether a filter is usable at all: the same check `matches_filter` applies
+/// when it refuses a pattern with no alternative, exposed so the daemon can
+/// reject an unusable filter at subscription (and edit) time instead of
+/// silently importing nothing forever.
+pub fn filter_is_valid(filter: &str) -> bool {
+    regex_lite(filter).is_some()
+}
+
 /// Minimal case-insensitive substring matcher with `|` alternatives.
 ///
 /// The roadmap asks for a regular expression; shipping a full engine is a dependency and a

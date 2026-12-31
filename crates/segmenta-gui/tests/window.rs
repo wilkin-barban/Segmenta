@@ -1975,6 +1975,80 @@ fn the_rss_panel_lists_adds_and_reports_a_failed_check() {
 }
 
 #[test]
+fn the_rss_panel_edits_a_feed_from_the_preloaded_form() {
+    run_gui("rss_edit", || {
+        let app = app("io.github.wilkin.Segmenta.RssEdit");
+        let fake = DemoClient::with_downloads(vec![download_row("task-1", "downloading", 1)]);
+        fake.set_rss_feeds(vec![json!({
+            "feed_id": "feed-1",
+            "name": "Releases",
+            "url": "https://example.test/feed.xml",
+            "filter": "1080p",
+            "destination": "/home/user/Descargas",
+            "interval_minutes": 60,
+            "last_checked_at": 1_700_000_000
+        })]);
+        let window = window_with(&app, &fake);
+
+        window.open_rss_dialog();
+        assert!(
+            pump_until(|| window.rss_rows().len() == 1, Duration::from_secs(3)),
+            "the feed never appeared: {:?}",
+            window.rss_rows()
+        );
+        let row = window.rss_rows().remove(0);
+        assert_eq!(row.filter.as_deref(), Some("1080p"));
+        assert_eq!(row.interval_minutes, 60);
+
+        // Editing loads the same form the add uses, with the current values.
+        window.select_rss_feed(0);
+        window.edit_selected_rss_feed();
+        let form = window.rss_form_values().expect("the form must be readable");
+        assert_eq!(form.0, "Releases");
+        assert_eq!(form.1, "https://example.test/feed.xml");
+        assert_eq!(form.2, "1080p");
+        assert_eq!(form.3, "/home/user/Descargas");
+        assert_eq!(form.4, "60");
+
+        // Saving goes out as rss.feed.update for the same feed, and the list
+        // is repainted with the daemon's new values.
+        window.update_rss_feed(
+            "Editado",
+            "https://example.test/feed.xml",
+            "720p",
+            "/tmp/otros",
+            Some(30),
+        );
+        assert!(
+            pump_until(
+                || fake.calls_to("rss.feed.update").len() == 1,
+                Duration::from_secs(3)
+            ),
+            "the edit form must reach the daemon"
+        );
+        let sent = &fake.calls_to("rss.feed.update")[0];
+        assert_eq!(sent["feed_id"], "feed-1");
+        assert_eq!(sent["name"], "Editado");
+        assert_eq!(sent["filter"], "720p");
+        assert_eq!(sent["destination"], "/tmp/otros");
+        assert_eq!(sent["interval_minutes"], 30);
+        assert!(
+            pump_until(
+                || window.rss_rows().first().map(|row| row.name.as_str()) == Some("Editado"),
+                Duration::from_secs(3)
+            ),
+            "the list must be repainted after saving: {:?}",
+            window.rss_rows()
+        );
+        let row = window.rss_rows().remove(0);
+        assert_eq!(row.feed_id, "feed-1");
+        assert_eq!(row.interval_minutes, 30);
+
+        window.close_rss_dialog();
+    });
+}
+
+#[test]
 fn add_dialog_routes_each_kind_to_its_daemon_method() {
     run_gui("add_dialog_kinds", || {
         let defaults = segmenta_gui::add_dialog::AddDefaults {

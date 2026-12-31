@@ -1,12 +1,16 @@
-//! RSS subscriptions panel: list, add, remove and check, with a visible failure.
+//! RSS subscriptions panel: list, add, edit, remove and check, with a visible failure.
 //!
 //! The panel talks to the daemon through the same IPC the CLI uses
-//! (`rss.feed.list`, `rss.feed.add`, `rss.feed.remove`, `rss.check_now`); it never fetches a
-//! feed itself, so the SSRF rules stay in one place.
+//! (`rss.feed.list`, `rss.feed.add`, `rss.feed.update`, `rss.feed.remove`,
+//! `rss.check_now`); it never fetches a feed itself, so the SSRF rules stay
+//! in one place. Editing reuses the add form, preloaded with the feed's
+//! current values, and saves through `rss.feed.update`, so the feed keeps
+//! its id and its seen history (Fase 5, ítem 5).
 
 use crate::adw::prelude::*;
 use crate::client::{Client, RequestBus};
 use crate::{adw, gtk};
+use segmenta_i18n::{tr, Msg};
 use serde_json::{json, Value};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -23,6 +27,10 @@ pub struct RssRow {
     pub url: String,
     /// Destination directory.
     pub destination: String,
+    /// Title filter, when the feed has one.
+    pub filter: Option<String>,
+    /// Minutes between polls.
+    pub interval_minutes: u32,
     /// Last poll, when it happened.
     pub last_checked: Option<i64>,
     /// Stable code of the last failed poll, persisted by the daemon (Fase 3).
@@ -36,6 +44,26 @@ pub(crate) struct RssPanel {
     pub(crate) list: gtk::ListBox,
     pub(crate) error: gtk::Label,
     pub(crate) rows: Rc<RefCell<Vec<RssRow>>>,
+    /// The add form, which is also the edit form.
+    pub(crate) name_entry: gtk::Entry,
+    /// URL field of the form.
+    pub(crate) url_entry: gtk::Entry,
+    /// Filter field of the form.
+    pub(crate) filter_entry: gtk::Entry,
+    /// Destination field of the form.
+    pub(crate) destination_entry: gtk::Entry,
+    /// Interval field of the form, in minutes.
+    pub(crate) interval_entry: gtk::Entry,
+    /// Button under the form: adds, or saves while a feed is being edited.
+    pub(crate) add_button: gtk::Button,
+    /// Button that loads the selected feed into the form for editing.
+    pub(crate) edit_button: gtk::Button,
+    /// Feed being edited, when the form is in edit mode.
+    pub(crate) editing: Rc<RefCell<Option<String>>>,
+}
+
+fn locale() -> segmenta_i18n::Locale {
+    segmenta_i18n::current()
 }
 
 impl RssPanel {
@@ -69,9 +97,11 @@ impl RssPanel {
 
         let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         let check = gtk::Button::with_label("Comprobar ahora");
+        let edit = gtk::Button::with_label(tr(locale(), Msg::Edit));
         let remove = gtk::Button::with_label("Quitar");
         let close = gtk::Button::with_label("Cerrar");
         actions.append(&check);
+        actions.append(&edit);
         actions.append(&remove);
         actions.append(&close);
         body.append(&actions);
@@ -87,7 +117,15 @@ impl RssPanel {
         filter.set_placeholder_text(Some("Filtro (1080p|x265)"));
         let destination = gtk::Entry::new();
         destination.set_placeholder_text(Some("Destino absoluto"));
-        for (row, entry) in [(0, &name), (1, &url), (2, &filter), (3, &destination)] {
+        let interval = gtk::Entry::new();
+        interval.set_placeholder_text(Some("Intervalo (min)"));
+        for (row, entry) in [
+            (0, &name),
+            (1, &url),
+            (2, &filter),
+            (3, &destination),
+            (4, &interval),
+        ] {
             form.attach(entry, 0, row, 1, 1);
         }
         body.append(&form);
@@ -101,10 +139,63 @@ impl RssPanel {
             list,
             error,
             rows: Rc::new(RefCell::new(Vec::new())),
+            name_entry: name,
+            url_entry: url,
+            filter_entry: filter,
+            destination_entry: destination,
+            interval_entry: interval,
+            add_button: add,
+            edit_button: edit,
+            editing: Rc::new(RefCell::new(None)),
         };
         let handle = window.clone();
         close.connect_clicked(move |_| handle.close());
         panel
+    }
+
+    /// Load one feed into the form and switch it to edit mode: saving now
+    /// updates this feed instead of adding a new one.
+    pub(crate) fn preload(&self, row: &RssRow) {
+        self.name_entry.set_text(&row.name);
+        self.url_entry.set_text(&row.url);
+        self.filter_entry
+            .set_text(row.filter.as_deref().unwrap_or(""));
+        self.destination_entry.set_text(&row.destination);
+        self.interval_entry
+            .set_text(&row.interval_minutes.to_string());
+        *self.editing.borrow_mut() = Some(row.feed_id.clone());
+        self.add_button.set_label(tr(locale(), Msg::SaveAction));
+    }
+
+    /// Leave edit mode and empty the form, back to adding subscriptions.
+    pub(crate) fn clear_editing(&self) {
+        *self.editing.borrow_mut() = None;
+        for entry in [
+            &self.name_entry,
+            &self.url_entry,
+            &self.filter_entry,
+            &self.destination_entry,
+            &self.interval_entry,
+        ] {
+            entry.set_text("");
+        }
+        self.add_button.set_label("Agregar suscripción");
+    }
+
+    /// Feed the form is editing, when it is in edit mode.
+    pub(crate) fn editing_id(&self) -> Option<String> {
+        self.editing.borrow().clone()
+    }
+
+    /// What the form currently holds: (name, url, filter, destination, interval).
+    pub(crate) fn form_values(&self) -> (String, String, String, String, String) {
+        (
+            self.name_entry.text().to_string(),
+            self.url_entry.text().to_string(),
+            self.filter_entry.text().to_string(),
+            self.destination_entry.text().to_string(),
+            self.interval_entry.text().to_string(),
+        )
     }
 
     pub(crate) fn fill(&self, rows: Vec<RssRow>) {
@@ -174,6 +265,8 @@ pub(crate) fn rows_from(value: &Value) -> Vec<RssRow> {
                     name: row["name"].as_str().unwrap_or_default().to_string(),
                     url: row["url"].as_str().unwrap_or_default().to_string(),
                     destination: row["destination"].as_str().unwrap_or_default().to_string(),
+                    filter: row["filter"].as_str().map(str::to_string),
+                    interval_minutes: row["interval_minutes"].as_u64().unwrap_or(60) as u32,
                     last_checked: row["last_checked_at"].as_i64(),
                     last_error: row["last_error"].as_str().map(str::to_string),
                     last_error_at: row["last_error_at"].as_i64(),
