@@ -5,6 +5,12 @@ Todos los cambios notables de Segmenta se documentan en este archivo.
 El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y el proyecto usa
 [Versionado semántico](https://semver.org/lang/es/).
 
+## [0.8.3] - 2027-01-01
+
+### Fixed
+
+- El actualizador automático vuelve a reiniciar el servicio al terminar: pedía el reinicio a una unidad systemd inexistente (`segmenta-daemon.service` en vez de `segmenta.service`), así que la 0.8.2 se instalaba en disco pero el daemon nunca se reiniciaba y el ciclo quedaba en `installing` hasta un reinicio manual. El nombre de la unidad queda en una constante del ayudante y un test de regresión lo ata al fichero de unidad que el paquete instala.
+
 ## [0.8.2] - 2027-01-01
 
 ### Added

@@ -41,6 +41,11 @@
     <control>touch</control>
   </supports>
   <releases>
+    <release version="0.8.3" date="2027-01-01">
+      <description>
+        <p>The self-updater restarts the service when it finishes: the previous release installed the new package but asked systemd to restart a unit name that does not exist, so the daemon kept running the old version until a manual restart. This release restarts the right unit and closes the update cycle on its own.</p>
+      </description>
+    </release>
     <release version="0.8.2" date="2027-01-01">
       <description>
         <p>The first update delivered by the new self-updater: this version arrives from inside the app, with the package verified before it installs, and the whole cycle recorded in the update history. Internal fixes and stability improvements only.</p>
