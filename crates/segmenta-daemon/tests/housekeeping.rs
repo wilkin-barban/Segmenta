@@ -91,6 +91,8 @@ fn record_at(id: &str, status: DownloadStatus, path: &Path) -> DownloadRecord {
         scheduled_at: None,
         password_required: false,
         category: None,
+        source_url: None,
+        refresh_count: 0,
     }
 }
 

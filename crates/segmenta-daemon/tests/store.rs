@@ -45,6 +45,8 @@ fn record(id: &str, status: DownloadStatus) -> DownloadRecord {
         scheduled_at: None,
         password_required: false,
         category: None,
+        source_url: None,
+        refresh_count: 0,
     }
 }
 
@@ -466,7 +468,7 @@ fn migration_from_v2_to_v3_preserves_data_and_creates_torrent_tables() {
     }
     let store = Store::open(&path).unwrap();
     assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 14);
+    assert_eq!(SCHEMA_VERSION, 15);
 
     let rows = store.list(None, 10, 0).unwrap();
     assert_eq!(rows.len(), 1);
@@ -947,7 +949,7 @@ fn a_legacy_site_login_is_listed_but_never_used_for_injection() {
 
 #[test]
 fn migration_from_v5_to_v6_adds_scheduled_at_column_and_preserves_rows() {
-    assert_eq!(SCHEMA_VERSION, 14);
+    assert_eq!(SCHEMA_VERSION, 15);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("segmenta-v5.db");
     {
@@ -1140,7 +1142,7 @@ fn rss_feeds_survive_a_restart_and_deduplicate_by_guid() {
 
 #[test]
 fn migration_from_v13_gains_the_category_column_and_preserves_rows() {
-    assert_eq!(SCHEMA_VERSION, 14);
+    assert_eq!(SCHEMA_VERSION, 15);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("segmenta-v13.db");
     {

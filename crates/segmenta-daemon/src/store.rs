@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Current schema version, stored in `PRAGMA user_version`.
-pub const SCHEMA_VERSION: i64 = 14;
+pub const SCHEMA_VERSION: i64 = 15;
 
 const SCHEMA_SQL: &str = include_str!("schema.sql");
 
@@ -412,6 +412,14 @@ pub struct DownloadRecord {
     /// Category resolved at add time (Fase 5, item 1); `None` when the
     /// category routing was off or the add did not classify the task.
     pub category: Option<String>,
+    /// Link the user originally gave, before the Debrid resolution replaced
+    /// it with a signed one (Fase 5, item 2). `None` when the resolution did
+    /// not change the link (direct adds and `direct: true`): there is nothing
+    /// to re-resolve for those tasks.
+    pub source_url: Option<String>,
+    /// Successful link refreshes of this task (Fase 5, item 2). The
+    /// automatic path stops at 3.
+    pub refresh_count: u32,
 }
 
 /// One row of `torrents`.
@@ -1454,6 +1462,19 @@ impl Store {
             // nullable: every existing task simply has no category yet.
             tx.execute_batch("ALTER TABLE downloads ADD COLUMN category TEXT")?;
         }
+        if current < 15 {
+            // Fase 5, ítem 2: the link before the Debrid resolution and the
+            // refresh counter. Additive: existing tasks have no source link
+            // (nothing to re-resolve) and zero refreshes.
+            if !has_column(&tx, "downloads", "source_url")? {
+                tx.execute_batch("ALTER TABLE downloads ADD COLUMN source_url TEXT")?;
+            }
+            if !has_column(&tx, "downloads", "refresh_count")? {
+                tx.execute_batch(
+                    "ALTER TABLE downloads ADD COLUMN refresh_count INTEGER NOT NULL DEFAULT 0",
+                )?;
+            }
+        }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
         Ok(SCHEMA_VERSION)
@@ -1653,9 +1674,9 @@ impl Store {
                 error_code, error_message, retry_count, priority, queue_name, download_type,
                 media_kind, media_format, playlist_title, playlist_count, batch_id,
                 quarantine_path, postprocess_exit, postprocess_message, scheduled_at, password_required,
-                category
+                category, source_url, refresh_count
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19,
-                       ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30)",
+                       ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32)",
             params![
                 record.id,
                 record.url,
@@ -1687,6 +1708,8 @@ impl Store {
                 record.scheduled_at,
                 record.password_required as i64,
                 record.category,
+                record.source_url,
+                record.refresh_count as i64,
             ],
         )?;
         Ok(())
@@ -1988,7 +2011,7 @@ impl Store {
                     error_code, error_message, retry_count, priority, queue_name, download_type,
                     created_at, completed_at,
                     media_kind, media_format, playlist_title, playlist_count, batch_id,
-                    quarantine_path, postprocess_exit, postprocess_message, scheduled_at, password_required, category
+                    quarantine_path, postprocess_exit, postprocess_message, scheduled_at, password_required, category, source_url, refresh_count
              FROM downloads WHERE id = ?1",
         )?;
         let row = statement.query_row(params![id], row_to_record).optional()?;
@@ -2014,7 +2037,7 @@ impl Store {
                             error_code, error_message, retry_count, priority, queue_name, download_type,
                             created_at, completed_at,
                             media_kind, media_format, playlist_title, playlist_count, batch_id,
-                    quarantine_path, postprocess_exit, postprocess_message, scheduled_at, password_required, category
+                    quarantine_path, postprocess_exit, postprocess_message, scheduled_at, password_required, category, source_url, refresh_count
                      FROM downloads WHERE status = ?3 ORDER BY created_at DESC, rowid DESC LIMIT ?1 OFFSET ?2",
                 )?;
                 let mapped =
@@ -2030,7 +2053,7 @@ impl Store {
                             error_code, error_message, retry_count, priority, queue_name, download_type,
                             created_at, completed_at,
                             media_kind, media_format, playlist_title, playlist_count, batch_id,
-                    quarantine_path, postprocess_exit, postprocess_message, scheduled_at, password_required, category
+                    quarantine_path, postprocess_exit, postprocess_message, scheduled_at, password_required, category, source_url, refresh_count
                      FROM downloads ORDER BY created_at DESC, rowid DESC LIMIT ?1 OFFSET ?2",
                 )?;
                 let mapped = statement.query_map(params![limit, offset], row_to_record)?;
@@ -2055,7 +2078,7 @@ impl Store {
                     error_code, error_message, retry_count, priority, queue_name, download_type,
                     created_at, completed_at,
                     media_kind, media_format, playlist_title, playlist_count, batch_id,
-                    quarantine_path, postprocess_exit, postprocess_message, scheduled_at, password_required, category
+                    quarantine_path, postprocess_exit, postprocess_message, scheduled_at, password_required, category, source_url, refresh_count
              FROM downloads WHERE queue_name = ?1 AND status = 'pending'
              ORDER BY priority DESC, created_at ASC, rowid ASC LIMIT ?2",
         )?;
@@ -2171,6 +2194,25 @@ impl Store {
             params![id, required as i64],
         )?;
         Ok(())
+    }
+
+    /// Substitute the URL of a task with a refreshed link (Fase 5, item 2):
+    /// `final_url` is cleared (the old redirect chain is gone) and
+    /// `refresh_count` grows by one. Everything else — segments,
+    /// `downloaded_bytes`, `etag`/`last_modified`, status and error — is
+    /// deliberately untouched: the engine re-probes on the next start and
+    /// its validator logic decides whether the downloaded bytes still
+    /// belong to the file the new link serves. Returns whether the task
+    /// exists.
+    pub fn apply_refresh(&self, id: &str, new_url: &str) -> Result<bool> {
+        let conn = self.lock();
+        let affected = conn.execute(
+            "UPDATE downloads SET url = ?2, final_url = NULL,
+                 refresh_count = refresh_count + 1
+             WHERE id = ?1",
+            params![id, new_url],
+        )?;
+        Ok(affected > 0)
     }
 
     pub fn record_postprocess(&self, id: &str, record: PostprocessRecord) {
@@ -2631,6 +2673,8 @@ fn row_to_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<DownloadRecord> {
         scheduled_at: row.get(29)?,
         password_required: row.get::<_, i64>(30)? != 0,
         category: row.get(31)?,
+        source_url: row.get(32)?,
+        refresh_count: row.get::<_, i64>(33)? as u32,
     })
 }
 

@@ -414,6 +414,14 @@ pub struct DownloadView {
     /// Category resolved at add time (Fase 5, item 1).
     #[serde(default)]
     pub category: Option<String>,
+    /// Link before the Debrid resolution, when it changed the link
+    /// (Fase 5, item 2): the GUI offers the refresh action from it. It is
+    /// the hoster link the user pasted, not a secret.
+    #[serde(default)]
+    pub source_url: Option<String>,
+    /// Successful link refreshes so far (Fase 5, item 2).
+    #[serde(default)]
+    pub refresh_count: u32,
 }
 
 /// Parameters of `download.extract_password` (Fase 5, item 7).

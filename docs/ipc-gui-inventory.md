@@ -38,6 +38,7 @@ excepciones justificadas.
 | `download.list` | gui | La lista principal de descargas. |
 | `download.pause` | gui | Detalle de la tarea y acciones de la lista. |
 | `download.resume` | gui | Detalle de la tarea y acciones de la lista. |
+| `download.refresh` | gui | Detalle de la tarea: «Refrescar enlace» cuando está fallida o pausada (Fase 5, ítem 2). |
 | `download.status` | gui | Detalle de la tarea: sondeo de estado y segmentos. |
 | `extension.open` | gui | Preferencias → Navegadores: abrir la página de extensiones. |
 | `extension.prepare` | gui | Preferencias → Navegadores: preparar la extensión por navegador. |
