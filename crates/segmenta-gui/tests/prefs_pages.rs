@@ -547,3 +547,58 @@ fn site_rules_page_lists_daemon_rules_and_shows_no_header_value() {
         );
     });
 }
+
+#[test]
+fn the_categories_editor_paints_the_switch_and_rows_and_saves_changes() {
+    run_gui("categories_editor", || {
+        let application = app();
+        let _ = application.register(gtk::gio::Cancellable::NONE);
+        let parent = window_prefs_parent(&application);
+
+        let mut settings = segmenta_gui::model::Settings::default();
+        settings.categories_enabled = true;
+        settings
+            .category_dirs
+            .insert("video".to_string(), "/tmp/seg-videos".to_string());
+        let save_log = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let save_sink = {
+            let log = std::rc::Rc::clone(&save_log);
+            std::rc::Rc::new(move |patch: serde_json::Value| {
+                log.borrow_mut().push(patch);
+            })
+        };
+        let editor = prefs::categories_group(&parent, &settings, save_sink);
+
+        assert!(editor.enabled.is_active());
+        assert_eq!(editor.rows.len(), 7);
+        let video = &editor.rows[0];
+        assert_eq!(video.key, "video");
+        assert_eq!(
+            video.row.subtitle().unwrap_or_default().to_string(),
+            "/tmp/seg-videos"
+        );
+        assert!(video.remove.is_sensitive());
+        let other = &editor.rows[6];
+        assert_eq!(other.key, "other");
+        assert!(!other.remove.is_sensitive());
+
+        // Removing the mapping saves the whole map without `video`.
+        video.remove.emit_by_name::<()>("clicked", &[]);
+        let logs = save_log.borrow().clone();
+        assert!(
+            logs.iter()
+                .any(|patch| patch == &serde_json::json!({ "category_dirs": {} })),
+            "removing the mapping must be saved, got {logs:?}"
+        );
+        assert!(!video.remove.is_sensitive());
+
+        // Turning the switch off saves `categories_enabled: false`.
+        editor.enabled.set_active(false);
+        let logs = save_log.borrow().clone();
+        assert!(
+            logs.iter()
+                .any(|patch| patch == &serde_json::json!({ "categories_enabled": false })),
+            "the switch must be saved, got {logs:?}"
+        );
+    });
+}

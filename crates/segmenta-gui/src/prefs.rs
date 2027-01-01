@@ -56,9 +56,22 @@ pub fn present(
         .build();
     download_dir.add_suffix(&gtk::Image::from_icon_name("folder-open-symbolic"));
     storage.add(&download_dir);
-    // Per-category folders are not part of the 0.2 UI: no row, no editor. The
-    // `category_dirs` setting is still read from old databases and kept as is.
     general.add(&storage);
+
+    // Category folders (Fase 5, item 1): the switch and one folder row per
+    // category, saving through `settings.update` like every other control.
+    let categories = categories_group(
+        parent,
+        &settings,
+        Rc::new({
+            let bus = Rc::clone(&bus);
+            let client = Arc::clone(&client);
+            move |patch: Value| {
+                bus.spawn(&client, "settings.update", patch);
+            }
+        }),
+    );
+    general.add(&categories.group);
 
     let session = adw::PreferencesGroup::builder()
         .title(tr(locale(), Msg::SessionSection))
@@ -1538,6 +1551,143 @@ fn index_of(list: &[&str], value: &str, fallback: u32) -> u32 {
         .position(|item| *item == value)
         .map(|index| index as u32)
         .unwrap_or(fallback)
+}
+
+/// The fixed categories and their display names, in classifier order.
+const CATEGORY_KEYS: [(&str, Msg); 7] = [
+    ("video", Msg::CategoryVideo),
+    ("audio", Msg::CategoryAudio),
+    ("images", Msg::CategoryImages),
+    ("documents", Msg::CategoryDocuments),
+    ("programs", Msg::CategoryPrograms),
+    ("archives", Msg::CategoryArchives),
+    ("other", Msg::CategoryOther),
+];
+
+/// One category row of the categories editor: its folder row and the button
+/// that removes the mapping.
+pub struct CategoryRow {
+    /// Stable category key (`video`, `audio`, ...).
+    pub key: &'static str,
+    /// Row that shows the mapped folder (or the general-folder note).
+    pub row: adw::ActionRow,
+    /// Button that removes the mapping.
+    pub remove: gtk::Button,
+}
+
+/// The categories editor of the Folders page (Fase 5, item 1).
+pub struct CategoriesGroup {
+    /// The group widget.
+    pub group: adw::PreferencesGroup,
+    /// The `categories_enabled` switch.
+    pub enabled: adw::SwitchRow,
+    /// One row per category, in [`CATEGORY_KEYS`] order.
+    pub rows: Vec<CategoryRow>,
+}
+
+/// Builds the categories editor: the `categories_enabled` switch plus one row
+/// per category with the portal folder picker (the same pattern as the
+/// download folder) and a button that removes the mapping. Every change is
+/// saved immediately through `save` as a `settings.update` patch; a category
+/// without a mapping shows the general-folder note instead of a path.
+pub fn categories_group(
+    parent: &adw::ApplicationWindow,
+    settings: &Settings,
+    save: std::rc::Rc<dyn Fn(serde_json::Value)>,
+) -> CategoriesGroup {
+    let group = adw::PreferencesGroup::builder()
+        .title(tr(locale(), Msg::CategoriesEnabled))
+        .build();
+    let enabled = adw::SwitchRow::builder()
+        .title(tr(locale(), Msg::CategoriesEnabled))
+        .subtitle(tr(locale(), Msg::CategoriesEnabledHint))
+        .active(settings.categories_enabled)
+        .build();
+    group.add(&enabled);
+    {
+        let save = std::rc::Rc::clone(&save);
+        enabled.connect_active_notify(move |row| {
+            save(json!({ "categories_enabled": row.is_active() }));
+        });
+    }
+
+    let dirs = std::rc::Rc::new(std::cell::RefCell::new(settings.category_dirs.clone()));
+    let mut rows = Vec::new();
+    for (key, msg) in CATEGORY_KEYS {
+        let current = settings.category_dirs.get(key).cloned();
+        let row = adw::ActionRow::builder()
+            .title(tr(locale(), msg))
+            .subtitle(
+                current
+                    .clone()
+                    .unwrap_or_else(|| tr(locale(), Msg::CategoryNoFolder).to_string()),
+            )
+            .activatable(true)
+            .build();
+        row.add_suffix(&gtk::Image::from_icon_name("folder-open-symbolic"));
+        let remove = gtk::Button::builder()
+            .icon_name("list-remove-symbolic")
+            .tooltip_text(tr(locale(), Msg::SiteLoginRemove))
+            .valign(gtk::Align::Center)
+            .sensitive(current.is_some())
+            .build();
+        remove.add_css_class("flat");
+        row.add_suffix(&remove);
+        group.add(&row);
+
+        {
+            let save = std::rc::Rc::clone(&save);
+            let dirs = std::rc::Rc::clone(&dirs);
+            let row_for_remove = row.clone();
+            let remove_for_state = remove.clone();
+            remove.connect_clicked(move |_| {
+                dirs.borrow_mut().remove(key);
+                row_for_remove.set_subtitle(tr(locale(), Msg::CategoryNoFolder));
+                remove_for_state.set_sensitive(false);
+                save(json!({ "category_dirs": &*dirs.borrow() }));
+            });
+        }
+        {
+            let save = std::rc::Rc::clone(&save);
+            let dirs = std::rc::Rc::clone(&dirs);
+            let row_for_picker = row.clone();
+            let remove_for_picker = remove.clone();
+            let parent_window = parent.clone();
+            row.connect_activated(move |_| {
+                let chooser = gtk::FileDialog::builder()
+                    .title(tr(locale(), Msg::ChooseCategoryFolder))
+                    .modal(true)
+                    .build();
+                let row = row_for_picker.clone();
+                let remove = remove_for_picker.clone();
+                let save = std::rc::Rc::clone(&save);
+                let dirs = std::rc::Rc::clone(&dirs);
+                chooser.select_folder(
+                    Some(&parent_window),
+                    None::<&gtk::gio::Cancellable>,
+                    move |result| {
+                        let Ok(file) = result else {
+                            return;
+                        };
+                        let Some(path) = file.path() else {
+                            return;
+                        };
+                        let path = path.to_string_lossy().to_string();
+                        dirs.borrow_mut().insert(key.to_string(), path.clone());
+                        row.set_subtitle(&path);
+                        remove.set_sensitive(true);
+                        save(json!({ "category_dirs": &*dirs.borrow() }));
+                    },
+                );
+            });
+        }
+        rows.push(CategoryRow { key, row, remove });
+    }
+    CategoriesGroup {
+        group,
+        enabled,
+        rows,
+    }
 }
 
 /// Builds the Video page (Fase 1).
