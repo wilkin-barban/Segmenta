@@ -41,6 +41,11 @@
     <control>touch</control>
   </supports>
   <releases>
+    <release version="0.8.2" date="2027-01-01">
+      <description>
+        <p>The first update delivered by the new self-updater: this version arrives from inside the app, with the package verified before it installs, and the whole cycle recorded in the update history. Internal fixes and stability improvements only.</p>
+      </description>
+    </release>
     <release version="0.8.1" date="2027-01-01">
       <description>
         <p>Segmenta now updates itself: a banner in the window offers the new version with its release notes and installs it in one click, after verifying the package. A new Updates page in Preferences shows the state and the history, and the browser extension folder moves to a fixed path so reloading it after an update is one gesture.</p>

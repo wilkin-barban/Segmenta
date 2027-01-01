@@ -5,6 +5,12 @@ Todos los cambios notables de Segmenta se documentan en este archivo.
 El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y el proyecto usa
 [Versionado semántico](https://semver.org/lang/es/).
 
+## [0.8.2] - 2027-01-01
+
+### Added
+
+- Primera release entregada por el propio sistema de actualización automática: las instalaciones 0.8.1 la reciben desde la aplicación, con el paquete verificado contra el SHA-256 que publica la API de GitHub y el ciclo completo (hallazgo, descarga, verificación, instalación y reinicio) registrado en el historial de «Actualizaciones».
+
 ## [0.8.1] - 2027-01-01
 
 ### Added

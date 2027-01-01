@@ -101,21 +101,20 @@ sólo después de que el daemon demuestra que tiene los bytes.
 
 ## Instalación
 
-**Estado de v0.8.1:** Segmenta se actualiza solo — el daemon comprueba una vez al
-día si hay una versión nueva, la descarga en segundo plano, la verifica contra el
-SHA-256 publicado y la ventana la ofrece con sus notas y un botón que la instala;
-la página «Actualizaciones» de Preferencias guarda el historial. La carpeta de la
-extensión pasa a una ruta fija, así que tras actualizar solo hay que recargarla en
-el navegador. La suplantación TLS sigue como seam y reproducir mientras descarga
-queda en decisión aparte.
+**Estado de v0.8.2:** primera versión entregada por el propio actualizador —
+las instalaciones 0.8.1 la reciben desde la aplicación, con el paquete
+verificado contra el SHA-256 publicado y el ciclo registrado en el historial
+de «Actualizaciones». Sin cambios visibles más allá de arreglos internos y
+mejoras de estabilidad. La suplantación TLS sigue como seam y reproducir
+mientras descarga queda en decisión aparte.
 
 ### Opción recomendada: Release `.deb`
 
 Descargá el paquete desde la
-[Release v0.8.1](https://github.com/wilkin-barban/Segmenta/releases/tag/v0.8.1), luego:
+[Release v0.8.2](https://github.com/wilkin-barban/Segmenta/releases/tag/v0.8.2), luego:
 
 ```bash
-sudo apt install ./segmenta_0.8.1-1_amd64.deb
+sudo apt install ./segmenta_0.8.2-1_amd64.deb
 systemctl --user daemon-reload
 systemctl --user enable --now segmenta.socket
 segmenta hello
@@ -299,7 +298,8 @@ en una sola vista; estos son los enlaces directos:
 
 | Versión | Publicación | Release | Notas |
 | --- | --- | --- | --- |
-| **0.8.1** (última) | 2027-01-01 | [Release](https://github.com/wilkin-barban/Segmenta/releases/tag/v0.8.1) | [Notas](packaging/release-notes-0.8.1.md) |
+| **0.8.2** (última) | 2027-01-01 | [Release](https://github.com/wilkin-barban/Segmenta/releases/tag/v0.8.2) | [Notas](packaging/release-notes-0.8.2.md) |
+| 0.8.1 | 2027-01-01 | [Release](https://github.com/wilkin-barban/Segmenta/releases/tag/v0.8.1) | [Notas](packaging/release-notes-0.8.1.md) |
 | 0.8.0 | 2027-01-01 | [Release](https://github.com/wilkin-barban/Segmenta/releases/tag/v0.8.0) | [Notas](packaging/release-notes-0.8.0.md) |
 | 0.7.0 | 2026-11-25 | [Release](https://github.com/wilkin-barban/Segmenta/releases/tag/v0.7.0) | [Notas](packaging/release-notes-0.7.0.md) |
 | 0.6.0 | 2026-11-24 | [Release](https://github.com/wilkin-barban/Segmenta/releases/tag/v0.6.0) | [Notas](packaging/release-notes-0.6.0.md) |
