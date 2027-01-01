@@ -111,6 +111,8 @@ struct DemoState {
     /// `rss.feed.list` answer, and whether `rss.check_now` fails.
     rss_feeds: Vec<Value>,
     rss_check_fails: bool,
+    /// `stats.summary` answer the tests set; absent means all zeroes.
+    stats_summary: Option<Value>,
     list_calls: usize,
     /// Every served request with its exact params, for contract assertions.
     calls: Vec<(String, Value)>,
@@ -170,6 +172,14 @@ impl DemoClient {
             .lock()
             .unwrap_or_else(|err| err.into_inner())
             .rss_feeds = feeds;
+    }
+
+    /// Set the `stats.summary` answer the window will display.
+    pub fn set_stats_summary(&self, summary: Value) {
+        self.state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .stats_summary = Some(summary);
     }
 
     /// Make `rss.check_now` answer like a feed that could not be fetched.
@@ -564,6 +574,12 @@ impl Client for DemoClient {
                 }))
             }
             "rss.feed.list" => Ok(Value::Array(state.rss_feeds.clone())),
+            "stats.summary" => Ok(state.stats_summary.clone().unwrap_or_else(|| {
+                json!({
+                    "totals": {"downloads": 0, "completed": 0, "failed": 0, "cancelled": 0, "bytes_downloaded": 0},
+                    "by_status": {}, "by_type": {}, "by_category": {}, "last_30_days": []
+                })
+            })),
             "rss.feed.add" => {
                 let url = params["url"].as_str().unwrap_or_default().to_string();
                 let name = params["name"].as_str().unwrap_or("feed").to_string();
