@@ -28,6 +28,7 @@ pub mod stream_media;
 pub mod torrent;
 pub mod trash;
 pub mod update;
+pub mod update_helper;
 pub mod vpn_relay;
 pub mod ziprepair;
 

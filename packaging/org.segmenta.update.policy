@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<!--
+  Self-update of Segmenta (0.8.1): the one privileged step of the feature.
+
+  The action is bound to exactly one program and one argument:
+  /usr/bin/segmenta-daemon with argv[1] "update-helper". That mode takes no
+  further arguments, reads only which version is pending from the invoking
+  user's state directory, re-reads the expected SHA-256 from the GitHub API
+  itself and installs the staged package only when the hashes match.
+
+  allow_active is "yes": the local user in their own active session installs
+  updates of their own application without a password prompt (the design's
+  decision 1). Remote and inactive sessions get no authorization.
+-->
+<policyconfig>
+  <vendor>Segmenta</vendor>
+  <vendor_url>https://github.com/wilkin-barban/Segmenta</vendor_url>
+
+  <action id="org.segmenta.update">
+    <description>Install a Segmenta update</description>
+    <message>Authentication is required to install a Segmenta update</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/bin/segmenta-daemon</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">update-helper</annotate>
+  </action>
+</policyconfig>

@@ -589,6 +589,112 @@ async fn update_ensure_rollback(ctx: &UpdateCtx) {
     }
 }
 
+/// The outcome the root helper leaves in `install-result.json`.
+struct InstallResult {
+    ok: bool,
+    version: String,
+    restart_requested: bool,
+    message: String,
+}
+
+/// Read the helper's result file, when one is waiting.
+fn update_read_install_result() -> Option<InstallResult> {
+    let dir = crate::update::updates_dir()?;
+    let body = std::fs::read_to_string(dir.join("install-result.json")).ok()?;
+    let value: Value = serde_json::from_str(&body).ok()?;
+    Some(InstallResult {
+        ok: value.get("ok").and_then(Value::as_bool).unwrap_or(false),
+        version: value
+            .get("version")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        restart_requested: value
+            .get("restart_requested")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        message: value
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+    })
+}
+
+/// How the helper is invoked: pkexec with the daemon binary's helper mode,
+/// exactly what the polkit action allows. Debug builds may substitute a
+/// stand-in through `SEGMENTA_UPDATE_INSTALL_CMD` (integration tests);
+/// release builds always use the real path.
+fn update_install_command() -> Vec<String> {
+    #[cfg(debug_assertions)]
+    if let Ok(command) = std::env::var("SEGMENTA_UPDATE_INSTALL_CMD") {
+        if !command.trim().is_empty() {
+            return command.split_whitespace().map(str::to_string).collect();
+        }
+    }
+    vec![
+        "pkexec".to_string(),
+        "/usr/bin/segmenta-daemon".to_string(),
+        "update-helper".to_string(),
+    ]
+}
+
+/// Run the helper and settle the outcome the restart does not settle itself:
+/// a failure (back to `ready`, recorded) or a success whose restart was not
+/// requested (recorded here; the version change at the next start closes the
+/// loop again in the reconciliation, guarded by the history).
+async fn update_install_task(ctx: UpdateCtx, version: String) {
+    let command = update_install_command();
+    let Some((program, args)) = command.split_first() else {
+        return;
+    };
+    let output = tokio::process::Command::new(program)
+        .args(args)
+        .output()
+        .await;
+    let fail = |ctx: &UpdateCtx, message: String| {
+        update_set_error_rt(&ctx.rt, Some(message.clone()));
+        update_set_phase_rt(&ctx.rt, "ready");
+        update_record_ctx(ctx, "install_failed", &version, &message);
+        ctx.bus.publish(
+            "update.event",
+            None,
+            json!({ "kind": "install_failed", "version": version }),
+        );
+    };
+    match output {
+        Ok(output) if output.status.success() => {
+            if let Some(result) = update_read_install_result() {
+                if let Some(dir) = crate::update::updates_dir() {
+                    let _ = std::fs::remove_file(dir.join("install-result.json"));
+                }
+                if result.ok && !result.restart_requested {
+                    update_record_ctx(&ctx, "installed", &version, "service restart pending");
+                    update_set_phase_rt(&ctx.rt, "installed");
+                    ctx.bus.publish(
+                        "update.event",
+                        None,
+                        json!({ "kind": "installed", "version": version }),
+                    );
+                } else if !result.ok {
+                    fail(&ctx, result.message.clone());
+                }
+                // ok + restart requested: this process is about to be
+                // replaced; the new daemon reconciles the install.
+            }
+        }
+        Ok(output) => {
+            fail(
+                &ctx,
+                format!("the install helper exited with {}", output.status),
+            );
+        }
+        Err(err) => {
+            fail(&ctx, format!("cannot run the install helper: {err}"));
+        }
+    }
+}
+
 impl Manager {
     /// Build a manager over an open store.
     pub fn new(
@@ -3495,10 +3601,13 @@ impl Manager {
         });
     }
 
-    /// `update.apply`: the user said "install". This step of the feature only
-    /// validates that a verified package is staged and moves the phase to
-    /// `installing`; the privileged invocation itself lands with the packaging
-    /// step of the same phase, which replaces this body.
+    /// `update.apply`: the user said "install". Writes the pending marker —
+    /// the only thing the root helper takes from us is *which* version; it
+    /// re-derives the digest from GitHub itself — and runs the helper through
+    /// pkexec in the background. The install restarts this very service, so
+    /// the outcome is reconciled by the next daemon at startup; when no
+    /// restart happens (the helper could not schedule it), the background
+    /// task reads the helper's result file and records the outcome itself.
     fn update_apply(&self) -> Result<Value, RpcError> {
         let settings = self.settings();
         let ready = !settings.update_ready_version.is_empty()
@@ -3510,13 +3619,31 @@ impl Manager {
         if !ready {
             return Err(RpcError::invalid_params("no verified update is staged"));
         }
+        let version = settings.update_latest_version.clone();
+        let Some(dir) = crate::update::updates_dir() else {
+            return Err(RpcError::internal("the state directory is not available"));
+        };
+        std::fs::create_dir_all(&dir)
+            .map_err(|err| RpcError::internal(format!("cannot create {}: {err}", dir.display())))?;
+        std::fs::write(
+            dir.join("pending.json"),
+            json!({ "version": version }).to_string(),
+        )
+        .map_err(|err| RpcError::internal(format!("cannot write the pending marker: {err}")))?;
+        // A stale result from an earlier attempt must not be read as this
+        // attempt's outcome.
+        let _ = std::fs::remove_file(dir.join("install-result.json"));
         self.update_set_phase("installing");
-        self.update_record("install_requested", &settings.update_latest_version, "");
+        self.update_record("install_requested", &version, "");
         self.bus.publish(
             "update.event",
             None,
-            json!({ "kind": "installing", "version": settings.update_latest_version }),
+            json!({ "kind": "installing", "version": version }),
         );
+        let ctx = self.update_ctx();
+        tokio::spawn(async move {
+            update_install_task(ctx, version).await;
+        });
         self.update_status()
     }
 
@@ -3527,6 +3654,64 @@ impl Manager {
     /// this release — leaves the browser pointing at fresh files in a path
     /// that never changes again.
     pub async fn update_reconcile_startup(&self) {
+        let settings = self.settings();
+        // A staged update that IS the version now running has landed: the
+        // previous daemon was restarted by its own install. Close the loop
+        // (unless the install task already recorded it before dying).
+        if !settings.update_ready_version.is_empty()
+            && settings.update_ready_version == crate::DAEMON_VERSION
+        {
+            let already = settings
+                .update_history
+                .iter()
+                .rev()
+                .find(|entry| entry.event == "installed")
+                .map(|entry| entry.version == settings.update_ready_version)
+                .unwrap_or(false);
+            if !already {
+                self.update_record("installed", &settings.update_ready_version, "");
+            }
+            let mut patch = serde_json::Map::new();
+            patch.insert("update_ready_version".to_string(), json!(""));
+            let _ = self.update_patch(patch);
+            self.update_set_phase("installed");
+            self.bus.publish(
+                "update.event",
+                None,
+                json!({ "kind": "installed", "version": crate::DAEMON_VERSION }),
+            );
+            if let Some(dir) = crate::update::updates_dir() {
+                let _ = std::fs::remove_file(dir.join("install-result.json"));
+                let _ = std::fs::remove_file(dir.join("pending.json"));
+            }
+        } else if let Some(result) = update_read_install_result() {
+            // A helper outcome the install task never saw (it was killed with
+            // the old daemon, or the helper ran while no daemon was up).
+            let version = if result.version.is_empty() {
+                settings.update_ready_version.clone()
+            } else {
+                result.version.clone()
+            };
+            if !version.is_empty() {
+                if result.ok {
+                    self.update_record(
+                        "installed",
+                        &version,
+                        if result.restart_requested {
+                            ""
+                        } else {
+                            "service restart pending"
+                        },
+                    );
+                } else {
+                    self.update_set_error(Some(result.message.clone()));
+                    self.update_record("install_failed", &version, &result.message);
+                }
+            }
+            if let Some(dir) = crate::update::updates_dir() {
+                let _ = std::fs::remove_file(dir.join("install-result.json"));
+            }
+        }
         let settings = self.settings();
         if !settings.update_latest_version.is_empty()
             && crate::update::version_is_newer(

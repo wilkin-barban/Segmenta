@@ -41,6 +41,7 @@ readonly REQUIRED_PATHS=(
     "usr/lib/mozilla/native-messaging-hosts/io.github.wilkin.segmenta.json"
     "usr/lib/systemd/user/segmenta.service"
     "usr/lib/systemd/user/segmenta.socket"
+    "usr/share/polkit-1/actions/org.segmenta.update.policy"
     "usr/share/applications/io.github.wilkin.Segmenta.desktop"
     "usr/share/applications/segmenta-handler.desktop"
     "usr/share/metainfo/io.github.wilkin.Segmenta.metainfo.xml"

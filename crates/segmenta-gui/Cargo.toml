@@ -104,6 +104,10 @@ assets = [
     ["../../packaging/native-messaging/opera.json", "etc/opera/native-messaging-hosts/io.github.wilkin.segmenta.json", "644"],
     ["../../packaging/native-messaging/firefox.json", "usr/lib/mozilla/native-messaging-hosts/io.github.wilkin.segmenta.json", "644"],
     ["../../packaging/segmenta.service", "usr/lib/systemd/user/", "644"],
+    # The one privileged step of the self-update (0.8.1): a polkit action bound to
+    # /usr/bin/segmenta-daemon with the single argument "update-helper". The daemon
+    # binary itself is the helper; this file is the whole privilege surface.
+    ["../../packaging/org.segmenta.update.policy", "usr/share/polkit-1/actions/", "644"],
     ["../../packaging/segmenta.socket", "usr/lib/systemd/user/", "644"],
     ["data/io.github.wilkin.Segmenta.desktop", "usr/share/applications/", "644"],
     ["data/io.github.wilkin.Segmenta.metainfo.xml", "usr/share/metainfo/", "644"],
