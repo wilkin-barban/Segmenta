@@ -158,6 +158,48 @@ pub fn parse_release(body: &str) -> Option<ReleaseInfo> {
     })
 }
 
+/// Cap for a downloaded package: the real `.deb` is ~12 MB, so anything wildly
+/// bigger is not our release and the download aborts instead of filling the disk.
+pub const MAX_DEB_BYTES: u64 = 256 * 1024 * 1024;
+
+/// The daemon's state directory (`$XDG_STATE_HOME/segmenta`, or
+/// `~/.local/state/segmenta`), where the update artifacts live.
+pub fn state_dir() -> Option<std::path::PathBuf> {
+    let base = std::env::var("XDG_STATE_HOME")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .filter(|value| !value.is_empty())
+                .map(|home| std::path::PathBuf::from(home).join(".local/state"))
+        })?;
+    Some(base.join("segmenta"))
+}
+
+/// Where staged packages and the rollback kit live.
+pub fn updates_dir() -> Option<std::path::PathBuf> {
+    state_dir().map(|dir| dir.join("updates"))
+}
+
+/// File name under which a version's package is staged.
+pub fn deb_file_name(version: &str) -> String {
+    format!("segmenta-{version}.deb")
+}
+
+/// SHA-256 of a file, lowercase hex — the same form the GitHub API publishes
+/// in the asset `digest`.
+pub fn sha256_file(path: &std::path::Path) -> Result<String, String> {
+    use sha2::Digest;
+    let mut file = std::fs::File::open(path)
+        .map_err(|err| format!("cannot open {}: {err}", path.display()))?;
+    let mut hasher = sha2::Sha256::new();
+    std::io::copy(&mut file, &mut hasher)
+        .map_err(|err| format!("cannot read {}: {err}", path.display()))?;
+    Ok(hex::encode(hasher.finalize()))
+}
+
 /// Live phase of the updater, kept in memory: it describes what the daemon is
 /// doing *now*, while everything durable (last check, latest known, history)
 /// lives in the settings store.

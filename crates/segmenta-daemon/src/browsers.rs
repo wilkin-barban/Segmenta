@@ -526,16 +526,40 @@ pub fn shipped_archive_path(family: &str) -> Option<PathBuf> {
     Some(system_path)
 }
 
-/// Get the prepared extension path if it exists and is valid.
-pub fn get_prepared_path(family: &str) -> Option<PathBuf> {
-    let data_home = std::env::var("XDG_DATA_HOME")
+/// The fixed, version-free folder a family's prepared extension lives in
+/// (0.8.1, decision 9): the browser keeps pointing at the same path across
+/// updates, and preparing a newer version replaces the contents in place.
+pub fn prepared_extension_dir(data_home: &Path, family: &str) -> PathBuf {
+    data_home.join("segmenta/extensions").join(family)
+}
+
+fn data_home() -> PathBuf {
+    std::env::var("XDG_DATA_HOME")
         .ok()
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| {
             let home = std::env::var("HOME").unwrap_or_default();
             PathBuf::from(home).join(".local/share")
-        });
+        })
+}
+
+/// Get the prepared extension path if it exists and is valid.
+///
+/// The fixed folder wins; the versioned folder of the running version is the
+/// fallback so a machine prepared by an older release keeps reporting its
+/// extension until the daemon prepares the fixed one (which it does at
+/// startup, see the update reconciliation).
+pub fn get_prepared_path(family: &str) -> Option<PathBuf> {
+    get_prepared_path_in(&data_home(), family)
+}
+
+/// [`get_prepared_path`] over an explicit data home, for tests.
+fn get_prepared_path_in(data_home: &Path, family: &str) -> Option<PathBuf> {
+    let fixed = prepared_extension_dir(data_home, family);
+    if fixed.join("manifest.json").is_file() && fixed.join("_locales").is_dir() {
+        return Some(fixed);
+    }
     let version = env!("CARGO_PKG_VERSION");
     let path = data_home
         .join("segmenta/extensions")
@@ -696,7 +720,11 @@ pub fn browser_status_json(
     })
 }
 
-/// Unzip and prepare browser extension(s) into $XDG_DATA_HOME/segmenta/extensions/<family>-<version>.
+/// Unzip and prepare browser extension(s) into the fixed folder
+/// $XDG_DATA_HOME/segmenta/extensions/<family> (since 0.8.1 the path carries
+/// no version, so the browser's loaded-extension path survives updates; the
+/// versioned folders of older releases are removed once the fixed one is in
+/// place).
 pub fn prepare_extension(family: &str) -> Result<Vec<(String, PathBuf)>, String> {
     let families = match family {
         "chromium" => vec!["chromium"],
@@ -705,24 +733,16 @@ pub fn prepare_extension(family: &str) -> Result<Vec<(String, PathBuf)>, String>
         _ => return Err(format!("unknown family `{family}`")),
     };
     let mut results = Vec::new();
-    let data_home = std::env::var("XDG_DATA_HOME")
-        .ok()
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            let home = std::env::var("HOME").unwrap_or_default();
-            PathBuf::from(home).join(".local/share")
-        });
+    let data_home = data_home();
     let extensions_base = data_home.join("segmenta/extensions");
     std::fs::create_dir_all(&extensions_base).map_err(|e| e.to_string())?;
-    let version = env!("CARGO_PKG_VERSION");
 
     for fam in families {
         let archive_path = shipped_archive_path(fam)
             .ok_or_else(|| format!("extension archive for `{fam}` not found"))?;
-        let target_dir = extensions_base.join(format!("{fam}-{version}"));
+        let target_dir = prepared_extension_dir(&data_home, fam);
         let rand_suffix: u64 = rand::random();
-        let temp_dir = extensions_base.join(format!("{fam}-{version}.tmp.{rand_suffix}"));
+        let temp_dir = extensions_base.join(format!("{fam}.tmp.{rand_suffix}"));
         if temp_dir.exists() {
             let _ = std::fs::remove_dir_all(&temp_dir);
         }
@@ -796,6 +816,17 @@ pub fn prepare_extension(family: &str) -> Result<Vec<(String, PathBuf)>, String>
         std::fs::rename(&temp_dir, &target_dir)
             .map_err(|e| format!("cannot rename extracted extension dir: {e}"))?;
 
+        // The versioned folders of older releases are superseded by the fixed
+        // one: remove them so the disk keeps exactly one copy per family.
+        if let Ok(entries) = std::fs::read_dir(&extensions_base) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with(&format!("{fam}-")) && entry.path().is_dir() {
+                    let _ = std::fs::remove_dir_all(entry.path());
+                }
+            }
+        }
+
         results.push((fam.to_string(), target_dir));
     }
 
@@ -837,6 +868,26 @@ mod tests {
 
     fn fake_dir() -> tempfile::TempDir {
         tempfile::tempdir().unwrap()
+    }
+
+    #[test]
+    fn the_fixed_extension_folder_wins_over_the_versioned_one() {
+        // 0.8.1: the prepared extension lives at a path with no version in it,
+        // so the browser keeps loading it across updates.
+        let dir = fake_dir();
+        let base = dir.path().join("segmenta/extensions");
+        let versioned = base.join(format!("chromium-{}", env!("CARGO_PKG_VERSION")));
+        std::fs::create_dir_all(versioned.join("_locales")).unwrap();
+        std::fs::write(versioned.join("manifest.json"), "{}").unwrap();
+        assert_eq!(
+            get_prepared_path_in(dir.path(), "chromium"),
+            Some(versioned.clone())
+        );
+        let fixed = base.join("chromium");
+        std::fs::create_dir_all(fixed.join("_locales")).unwrap();
+        std::fs::write(fixed.join("manifest.json"), "{}").unwrap();
+        assert_eq!(get_prepared_path_in(dir.path(), "chromium"), Some(fixed));
+        assert_eq!(get_prepared_path_in(dir.path(), "firefox"), None);
     }
 
     #[test]
