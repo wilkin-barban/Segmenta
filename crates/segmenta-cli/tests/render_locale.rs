@@ -36,6 +36,7 @@ fn view() -> DownloadView {
         quarantine_path: None,
         scheduled_at: None,
         password_required: false,
+        category: None,
         segments: vec![SegmentView {
             id: 1,
             start_offset: 0,

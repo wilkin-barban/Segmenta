@@ -57,6 +57,7 @@ fn record(id: &str, status: DownloadStatus) -> DownloadRecord {
         postprocess_message: None,
         scheduled_at: None,
         password_required: false,
+        category: None,
     }
 }
 

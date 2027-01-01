@@ -97,6 +97,7 @@ fn record(id: &str, url: &str, final_path: &Path) -> DownloadRecord {
         postprocess_message: None,
         scheduled_at: None,
         password_required: false,
+        category: None,
     }
 }
 

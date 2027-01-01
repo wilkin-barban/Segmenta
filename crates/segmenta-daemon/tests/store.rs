@@ -44,6 +44,7 @@ fn record(id: &str, status: DownloadStatus) -> DownloadRecord {
         postprocess_message: None,
         scheduled_at: None,
         password_required: false,
+        category: None,
     }
 }
 
@@ -465,7 +466,7 @@ fn migration_from_v2_to_v3_preserves_data_and_creates_torrent_tables() {
     }
     let store = Store::open(&path).unwrap();
     assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 13);
+    assert_eq!(SCHEMA_VERSION, 14);
 
     let rows = store.list(None, 10, 0).unwrap();
     assert_eq!(rows.len(), 1);
@@ -946,7 +947,7 @@ fn a_legacy_site_login_is_listed_but_never_used_for_injection() {
 
 #[test]
 fn migration_from_v5_to_v6_adds_scheduled_at_column_and_preserves_rows() {
-    assert_eq!(SCHEMA_VERSION, 13);
+    assert_eq!(SCHEMA_VERSION, 14);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("segmenta-v5.db");
     {
@@ -1135,4 +1136,105 @@ fn rss_feeds_survive_a_restart_and_deduplicate_by_guid() {
     assert!(reopened.rss_feeds().unwrap().is_empty());
     assert!(!reopened.rss_seen("feed-1", "guid-a").unwrap());
     assert!(!reopened.remove_rss_feed("feed-1").unwrap());
+}
+
+#[test]
+fn migration_from_v13_gains_the_category_column_and_preserves_rows() {
+    assert_eq!(SCHEMA_VERSION, 14);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("segmenta-v13.db");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.pragma_update(None, "user_version", 13).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS queues (name TEXT PRIMARY KEY, max_active INTEGER NOT NULL DEFAULT 1);
+            INSERT OR IGNORE INTO queues(name, max_active) VALUES ('main', 3);
+            CREATE TABLE downloads (
+                id TEXT PRIMARY KEY,
+                url TEXT NOT NULL,
+                final_url TEXT,
+                final_path TEXT NOT NULL,
+                temp_path TEXT,
+                total_bytes INTEGER,
+                downloaded_bytes INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL,
+                supports_ranges BOOLEAN NOT NULL DEFAULT 0,
+                etag TEXT,
+                last_modified TEXT,
+                content_type TEXT,
+                expected_checksum TEXT,
+                error_code INTEGER,
+                error_message TEXT,
+                retry_count INTEGER NOT NULL DEFAULT 0,
+                priority INTEGER NOT NULL DEFAULT 0,
+                queue_name TEXT NOT NULL DEFAULT 'main',
+                download_type TEXT NOT NULL DEFAULT 'direct',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                completed_at TIMESTAMP,
+                media_kind TEXT,
+                media_format TEXT,
+                playlist_title TEXT,
+                playlist_count INTEGER,
+                batch_id TEXT,
+                quarantine_path TEXT,
+                postprocess_exit INTEGER,
+                postprocess_message TEXT,
+                scheduled_at TEXT,
+                password_required INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO downloads(id, url, final_path, status) VALUES ('old-13', 'http://example.test', '/tmp/old.bin', 'pending');
+        "#,
+        )
+        .unwrap();
+    }
+    let store = Store::open(&path).unwrap();
+    assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
+    let row = store.get("old-13").unwrap().expect("row exists");
+    assert_eq!(row.id, "old-13");
+    assert_eq!(row.category, None);
+
+    // A task inserted after the migration keeps its category.
+    let mut kept = record("kept-14", DownloadStatus::Pending);
+    kept.category = Some("video".to_string());
+    store.insert_download(&kept).unwrap();
+    assert_eq!(
+        store.get("kept-14").unwrap().unwrap().category.as_deref(),
+        Some("video")
+    );
+    assert_eq!(store.list(None, 10, 0).unwrap().len(), 2);
+}
+
+#[test]
+fn categories_enabled_defaults_off_and_persists_with_the_category_dirs() {
+    let (_dir, store) = open_temp();
+    let settings = store.settings().unwrap();
+    assert!(!settings.categories_enabled);
+    assert!(settings.category_dirs.is_empty());
+
+    store
+        .update_settings(
+            json!({
+                "categories_enabled": true,
+                "category_dirs": { "video": "/tmp/seg-videos" }
+            })
+            .as_object()
+            .unwrap(),
+        )
+        .unwrap();
+    let settings = store.settings().unwrap();
+    assert!(settings.categories_enabled);
+    assert_eq!(
+        settings.category_dirs.get("video").map(String::as_str),
+        Some("/tmp/seg-videos")
+    );
+
+    // A relative category folder is rejected like every other folder setting.
+    assert!(store
+        .update_settings(
+            json!({ "category_dirs": { "video": "relative/path" } })
+                .as_object()
+                .unwrap(),
+        )
+        .is_err());
 }

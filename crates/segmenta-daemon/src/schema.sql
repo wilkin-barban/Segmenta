@@ -52,7 +52,9 @@ CREATE TABLE IF NOT EXISTS downloads (
     -- Paquete al que pertenece la descarga; NULL es "suelta" (v7).
     package_id TEXT REFERENCES packages(id) ON DELETE SET NULL,
     -- Espera de contraseña de extracción (v13, Fase 5 ítem 7).
-    password_required INTEGER NOT NULL DEFAULT 0
+    password_required INTEGER NOT NULL DEFAULT 0,
+    -- Categoría resuelta en el alta (v14, Fase 5 ítem 1); NULL si no aplica.
+    category TEXT
 );
 
 CREATE TABLE IF NOT EXISTS download_headers (
