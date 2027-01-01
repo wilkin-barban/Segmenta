@@ -302,6 +302,79 @@ pub fn render_queues(locale: Locale, queues: &serde_json::Value) -> String {
     out
 }
 
+/// `YYYY-MM-DD HH:MM` (UTC) for a milliseconds-since-epoch stamp.
+pub fn format_epoch_ms(ms: u64) -> String {
+    let secs = (ms / 1000) as i64;
+    let days = secs.div_euclid(86_400);
+    let day_secs = secs.rem_euclid(86_400);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let mut year = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    if month <= 2 {
+        year += 1;
+    }
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}",
+        day_secs / 3600,
+        (day_secs % 3600) / 60
+    )
+}
+
+/// Self-update status: current and latest versions, the verdict, the phase
+/// and when the last check ran.
+pub fn render_update_status(locale: Locale, value: &Value) -> String {
+    let mut out = String::new();
+    let current = value
+        .get("current_version")
+        .and_then(Value::as_str)
+        .unwrap_or("-");
+    out.push_str(&format!(
+        "{}: {current}\n",
+        tr(locale, Msg::UpdateCurrentVersion)
+    ));
+    match value
+        .get("latest")
+        .and_then(|latest| latest.get("version"))
+        .and_then(Value::as_str)
+    {
+        Some(version) => {
+            out.push_str(&format!(
+                "{}: {version}\n",
+                tr(locale, Msg::UpdateLatestVersion)
+            ));
+            if value.get("update_available").and_then(Value::as_bool) == Some(true) {
+                out.push_str(&format!("{}\n", tr(locale, Msg::UpdateAvailableLine)));
+            } else {
+                out.push_str(&format!("{}\n", tr(locale, Msg::UpdateUpToDate)));
+            }
+        }
+        None => out.push_str(&format!("{}\n", tr(locale, Msg::UpdateUpToDate))),
+    }
+    if let Some(phase) = value.get("phase").and_then(Value::as_str) {
+        out.push_str(&format!("{}: {phase}\n", tr(locale, Msg::UpdatePhase)));
+    }
+    let last = value
+        .get("last_check_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let last_text = if last == 0 {
+        tr(locale, Msg::UpdateNever).to_string()
+    } else {
+        format_epoch_ms(last)
+    };
+    out.push_str(&format!(
+        "{}: {last_text}\n",
+        tr(locale, Msg::UpdateLastCheck)
+    ));
+    out
+}
+
 pub fn render_extension_status(_locale: Locale, value: &Value) -> String {
     let Some(browsers) = value.get("browsers").and_then(Value::as_array) else {
         return format!("{value}\n");

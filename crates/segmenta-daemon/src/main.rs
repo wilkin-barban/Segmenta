@@ -169,6 +169,24 @@ async fn serve(args: Args) -> Result<(), String> {
             }
         });
     }
+    // Self-update checks ride the same dumb 60 s cadence as the feeds: the manager
+    // itself decides whether a check is due (auto setting, startup throttle and the
+    // 24 h interval all live in its settings), so this loop only has to call.
+    {
+        let manager = Arc::clone(&manager);
+        let mut shutdown = shutdown_rx.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+            loop {
+                tokio::select! {
+                    _ = shutdown.changed() => break,
+                    _ = tick.tick() => {
+                        let _ = manager.update_check_due().await;
+                    }
+                }
+            }
+        });
+    }
     // With a VPN interface configured, every external tool goes through this relay: it is
     // the only proxy that binds its sockets to the tunnel. Without the interface it never
     // starts, so a user without a VPN keeps the previous behaviour untouched.

@@ -508,6 +508,15 @@ catalog! {
     RefreshLink => { en: "Refresh link", es: "Refrescar enlace", pt: "Atualizar link" },
     RefreshLinkDone => { en: "Link refreshed: the task is queued again", es: "Enlace refrescado: la tarea vuelve a la cola", pt: "Link atualizado: a tarefa voltou para a fila" },
     DebridClearToken => { en: "Remove token", es: "Borrar token", pt: "Apagar token" },
+    UpdateCurrentVersion => { en: "current version", es: "versión actual", pt: "versão atual" },
+    UpdateLatestVersion => { en: "latest version", es: "última versión", pt: "versão mais recente" },
+    UpdateAvailableLine => { en: "update available", es: "actualización disponible", pt: "atualização disponível" },
+    UpdateUpToDate => { en: "Segmenta is up to date", es: "Segmenta está actualizado", pt: "O Segmenta está atualizado" },
+    UpdatePhase => { en: "phase", es: "fase", pt: "fase" },
+    UpdateLastCheck => { en: "last check", es: "última comprobación", pt: "última verificação" },
+    UpdatePostponedDone => { en: "update postponed for 7 days", es: "actualización pospuesta 7 días", pt: "atualização adiada por 7 dias" },
+    UpdateSkippedDone => { en: "version skipped; it will not be offered again", es: "versión saltada; no se volverá a ofrecer", pt: "versão ignorada; não será oferecida de novo" },
+    UpdateNever => { en: "never", es: "nunca", pt: "nunca" },
 }
 
 /// Localized text for a stable JSON-RPC error code.

@@ -249,6 +249,12 @@ pub struct Manager {
     /// Wake-up of the queue scheduler, signalled whenever a task stops running.
     scheduler_wake: Arc<Notify>,
     started: std::time::Instant,
+    /// Self-update live state (phase, download progress, last error). Everything
+    /// durable about updates lives in the settings store; this is only the now.
+    update_rt: Mutex<crate::update::UpdateRuntime>,
+    /// Releases feed the checker reads (GitHub in production; a local fake feed
+    /// in debug-build tests, see `update::feed_url_from_env`).
+    update_feed_url: String,
 }
 
 /// The editable fields of an RSS feed after the validation shared by
@@ -298,6 +304,8 @@ impl Manager {
             clock: Mutex::new(Arc::new(LocalClock)),
             scheduler_wake: Arc::new(Notify::new()),
             started: std::time::Instant::now(),
+            update_rt: Mutex::new(crate::update::UpdateRuntime::default()),
+            update_feed_url: crate::update::feed_url_from_env(),
         }
     }
 
@@ -3104,6 +3112,330 @@ impl Manager {
         }));
         *current = updated.clone();
         serde_json::to_value(updated).map_err(|err| RpcError::internal(err.to_string()))
+    }
+
+    // ------------------------------------------------------------ self-update
+
+    /// Persist an update-state patch through the same door as `settings.update`
+    /// (store first, cache second, under the settings lock), without the side
+    /// effects that belong to user-facing settings (rate bucket, DNS).
+    fn update_patch(&self, patch: serde_json::Map<String, Value>) -> Result<Settings, RpcError> {
+        let mut current = self.settings.lock().unwrap_or_else(|err| err.into_inner());
+        let updated = self.store.update_settings(&patch).map_err(store_error)?;
+        *current = updated.clone();
+        Ok(updated)
+    }
+
+    /// Append one entry to the persisted update history (capped, newest last).
+    fn update_record(&self, event: &str, version: &str, detail: &str) {
+        let mut history = self.settings().update_history;
+        history.push(crate::store::UpdateHistoryEntry {
+            at_ms: crate::update::now_ms(),
+            event: event.to_string(),
+            version: version.to_string(),
+            detail: detail.to_string(),
+        });
+        if history.len() > crate::update::HISTORY_CAP {
+            history.drain(0..history.len() - crate::update::HISTORY_CAP);
+        }
+        let mut patch = serde_json::Map::new();
+        patch.insert("update_history".to_string(), json!(history));
+        if let Err(err) = self.update_patch(patch) {
+            tracing::warn!(error = %err.message, "update history could not be persisted");
+        }
+    }
+
+    fn update_set_phase(&self, phase: &str) {
+        let mut rt = self.update_rt.lock().unwrap_or_else(|err| err.into_inner());
+        rt.phase = phase.to_string();
+        if phase != "downloading" {
+            rt.downloaded = 0;
+            rt.total = 0;
+        }
+    }
+
+    fn update_set_error(&self, message: Option<String>) {
+        let mut rt = self.update_rt.lock().unwrap_or_else(|err| err.into_inner());
+        rt.last_error = message;
+    }
+
+    /// HTTP client for the update feed and the assets, mirroring `rss_fetch`:
+    /// through the VPN relay when one is active, plain otherwise.
+    fn update_http_client(&self, timeout_secs: u64) -> Result<reqwest::Client, String> {
+        let mut builder =
+            reqwest::Client::builder().timeout(std::time::Duration::from_secs(timeout_secs));
+        if let Some(url) = crate::vpn_relay::active_url() {
+            builder = builder
+                .proxy(reqwest::Proxy::all(&url).map_err(|_| "invalid vpn relay".to_string())?);
+        }
+        builder
+            .build()
+            .map_err(|err| format!("cannot build the update http client: {err}"))
+    }
+
+    /// One conditional GET of the releases feed. `Ok(None)` is a 304: the stored
+    /// latest still stands. Errors are plain strings: a failed check is a noted
+    /// condition, never a user-facing error (design §5).
+    async fn update_fetch_release(
+        &self,
+    ) -> Result<(Option<crate::update::ReleaseInfo>, Option<String>), String> {
+        let settings = self.settings();
+        let client = self.update_http_client(30)?;
+        let mut request = client
+            .get(&self.update_feed_url)
+            .header(
+                reqwest::header::USER_AGENT,
+                concat!("segmenta/", env!("CARGO_PKG_VERSION")),
+            )
+            .header(reqwest::header::ACCEPT, "application/vnd.github+json");
+        if let Ok(token) = std::env::var("SEGMENTA_GITHUB_TOKEN") {
+            if !token.trim().is_empty() {
+                request = request.header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"));
+            }
+        }
+        if !settings.update_feed_etag.is_empty() {
+            request = request.header(
+                reqwest::header::IF_NONE_MATCH,
+                settings.update_feed_etag.as_str(),
+            );
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|err| format!("the releases feed could not be read: {err}"))?;
+        if response.status() == reqwest::StatusCode::NOT_MODIFIED {
+            return Ok((None, None));
+        }
+        if !response.status().is_success() {
+            return Err(format!("the releases feed answered {}", response.status()));
+        }
+        let etag = response
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
+        let body = response
+            .text()
+            .await
+            .map_err(|err| format!("the releases feed could not be read: {err}"))?;
+        let release = crate::update::parse_release(&body)
+            .ok_or_else(|| "the releases feed answer could not be parsed".to_string())?;
+        Ok((Some(release), etag))
+    }
+
+    /// The check itself: fetch, persist what was learned, announce a find.
+    /// Returns the status JSON on success; on failure the error is recorded in
+    /// the runtime state and also returned, for the callers that log it.
+    async fn update_check_inner(&self) -> Result<Value, String> {
+        self.update_set_phase("checking");
+        let (release, etag) = match self.update_fetch_release().await {
+            Ok(pair) => pair,
+            Err(message) => {
+                self.update_set_error(Some(message.clone()));
+                self.update_set_phase("idle");
+                return Err(message);
+            }
+        };
+        let previous_latest = self.settings().update_latest_version.clone();
+        let mut patch = serde_json::Map::new();
+        patch.insert(
+            "update_last_check_ms".to_string(),
+            json!(crate::update::now_ms()),
+        );
+        if let Some(etag) = etag {
+            patch.insert("update_feed_etag".to_string(), json!(etag));
+        }
+        let mut latest_version = previous_latest.clone();
+        if let Some(release) = &release {
+            latest_version = release.version.clone();
+            patch.insert("update_latest_version".to_string(), json!(release.version));
+            patch.insert("update_latest_notes".to_string(), json!(release.notes));
+            patch.insert("update_latest_url".to_string(), json!(release.html_url));
+        }
+        self.update_patch(patch)
+            .map_err(|err| err.message.clone())?;
+        let available = crate::update::version_is_newer(&latest_version, crate::DAEMON_VERSION);
+        self.update_set_error(None);
+        if available {
+            self.update_set_phase("available");
+            if latest_version != previous_latest {
+                self.update_record("found", &latest_version, "");
+                self.bus.publish(
+                    "update.event",
+                    None,
+                    json!({ "kind": "available", "version": latest_version }),
+                );
+            }
+        } else {
+            self.update_set_phase("idle");
+        }
+        Ok(json!({
+            "checked": true,
+            "latest_version": latest_version,
+            "update_available": available,
+        }))
+    }
+
+    /// `update.check_now`: a check on demand, whatever the cadence says. Feed
+    /// failures land in the status (`last_error`), not in the RPC error: the
+    /// Updates page is where they belong.
+    async fn update_check_now(&self) -> Result<Value, RpcError> {
+        {
+            let mut rt = self.update_rt.lock().unwrap_or_else(|err| err.into_inner());
+            rt.startup_check_done = true;
+        }
+        let _ = self.update_check_inner().await;
+        self.update_status()
+    }
+
+    /// The periodic door the 60 s loop calls. Due means: the auto setting is on
+    /// and either this process has not run its startup check yet (with the 6 h
+    /// brake over the persisted last check) or 24 h went by since the last one.
+    pub async fn update_check_due(&self) -> Value {
+        let settings = self.settings();
+        if !settings.update_auto_check {
+            return json!({ "checked": false, "reason": "disabled" });
+        }
+        let now = crate::update::now_ms();
+        let since = now.saturating_sub(settings.update_last_check_ms);
+        let startup_pending = {
+            let rt = self.update_rt.lock().unwrap_or_else(|err| err.into_inner());
+            !rt.startup_check_done
+        };
+        let due = if startup_pending {
+            settings.update_last_check_ms == 0 || since >= crate::update::STARTUP_THROTTLE_MS
+        } else {
+            since >= crate::update::PERIODIC_INTERVAL_MS
+        };
+        if !due {
+            return json!({ "checked": false, "reason": "not_due" });
+        }
+        {
+            let mut rt = self.update_rt.lock().unwrap_or_else(|err| err.into_inner());
+            rt.startup_check_done = true;
+        }
+        match self.update_check_inner().await {
+            Ok(value) => value,
+            Err(message) => {
+                tracing::info!(error = %message, "update check failed; will retry next cycle");
+                json!({ "checked": false, "reason": "error", "error": message })
+            }
+        }
+    }
+
+    /// `update.status`: everything the banner, the Updates page and the CLI
+    /// render, in one answer.
+    fn update_status(&self) -> Result<Value, RpcError> {
+        let settings = self.settings();
+        let (phase, downloaded, total, last_error) = {
+            let rt = self.update_rt.lock().unwrap_or_else(|err| err.into_inner());
+            (
+                rt.phase.clone(),
+                rt.downloaded,
+                rt.total,
+                rt.last_error.clone(),
+            )
+        };
+        let latest = if settings.update_latest_version.is_empty() {
+            Value::Null
+        } else {
+            json!({
+                "version": settings.update_latest_version,
+                "notes": settings.update_latest_notes,
+                "html_url": settings.update_latest_url,
+            })
+        };
+        let available =
+            crate::update::version_is_newer(&settings.update_latest_version, crate::DAEMON_VERSION);
+        let now = crate::update::now_ms();
+        let postponed_active = !settings.update_postponed_version.is_empty()
+            && settings.update_postponed_version == settings.update_latest_version
+            && settings.update_postponed_until_ms > now;
+        let offered = available
+            && settings.update_skipped_version != settings.update_latest_version
+            && !postponed_active;
+        let history: Vec<Value> = settings
+            .update_history
+            .iter()
+            .rev()
+            .map(|entry| {
+                json!({
+                    "at_ms": entry.at_ms,
+                    "event": entry.event,
+                    "version": entry.version,
+                    "detail": entry.detail,
+                })
+            })
+            .collect();
+        Ok(json!({
+            "current_version": crate::DAEMON_VERSION,
+            "auto_check": settings.update_auto_check,
+            "last_check_ms": settings.update_last_check_ms,
+            "latest": latest,
+            "update_available": available,
+            "offered": offered,
+            "postponed_version": settings.update_postponed_version,
+            "postponed_until_ms": settings.update_postponed_until_ms,
+            "skipped_version": settings.update_skipped_version,
+            "phase": phase,
+            "downloaded_bytes": downloaded,
+            "total_bytes": total,
+            "last_error": last_error,
+            "history": history,
+        }))
+    }
+
+    /// `update.postpone`: «Ahora no» — the banner stays away from this version
+    /// for 7 days (decision 4).
+    fn update_postpone(&self, params: Option<Value>) -> Result<Value, RpcError> {
+        let settings = self.settings();
+        let version = params
+            .as_ref()
+            .and_then(|params| params.get("version"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| settings.update_latest_version.clone());
+        if version.is_empty() {
+            return Err(RpcError::invalid_params("no version to postpone"));
+        }
+        let mut patch = serde_json::Map::new();
+        patch.insert("update_postponed_version".to_string(), json!(version));
+        patch.insert(
+            "update_postponed_until_ms".to_string(),
+            json!(crate::update::now_ms() + crate::update::POSTPONE_MS),
+        );
+        self.update_patch(patch)?;
+        self.update_record("postponed", &version, "");
+        self.bus.publish(
+            "update.event",
+            None,
+            json!({ "kind": "postponed", "version": version }),
+        );
+        self.update_status()
+    }
+
+    /// `update.skip`: this version is never offered again (decision 4).
+    fn update_skip(&self, params: Option<Value>) -> Result<Value, RpcError> {
+        let settings = self.settings();
+        let version = params
+            .as_ref()
+            .and_then(|params| params.get("version"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| settings.update_latest_version.clone());
+        if version.is_empty() {
+            return Err(RpcError::invalid_params("no version to skip"));
+        }
+        let mut patch = serde_json::Map::new();
+        patch.insert("update_skipped_version".to_string(), json!(version));
+        self.update_patch(patch)?;
+        self.update_record("skipped", &version, "");
+        self.bus.publish(
+            "update.event",
+            None,
+            json!({ "kind": "skipped", "version": version }),
+        );
+        self.update_status()
     }
 
     fn queues(&self) -> Result<Value, RpcError> {
@@ -6423,6 +6755,10 @@ impl RpcHandler for Manager {
                 }
                 "settings.get" => self.settings_get(),
                 "settings.update" => self.settings_update(params),
+                "update.status" => self.update_status(),
+                "update.check_now" => self.update_check_now().await,
+                "update.postpone" => self.update_postpone(params),
+                "update.skip" => self.update_skip(params),
                 "queue.list" => self.queues(),
                 "queue.create" => {
                     let parsed: QueueCreateParams = serde_json::from_value(parse(params)?)

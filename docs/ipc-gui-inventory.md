@@ -88,4 +88,8 @@ excepciones justificadas.
 | `torrent.add` | gui | Diálogo de alta, tipo Torrent (un magnet o un `.torrent` siempre es torrent) (Fase 3). |
 | `torrent.probe` | exception | El sondeo ocurre dentro de `torrent.add` al dar de alta; el sondeo suelto es una comprobación previa de CLI/API. |
 | `torrent.status` | exception | El estado de un torrent es el de su descarga: la GUI usa la vista unificada `download.list`/`download.status`. |
+| `update.check_now` | exception | Auto-actualización (0.8.1): la CLI lo ofrece con `segmenta update check`; el cartel y la página «Actualizaciones» de Preferencias llegan en el PR de GUI de la misma fase y lo reclasifican. |
+| `update.postpone` | exception | Auto-actualización (0.8.1): la CLI lo ofrece con `segmenta update postpone`; el botón «Ahora no» del cartel llega en el PR de GUI de la misma fase y lo reclasifica. |
+| `update.skip` | exception | Auto-actualización (0.8.1): la CLI lo ofrece con `segmenta update skip`; el botón «Saltar esta versión» de Preferencias llega en el PR de GUI de la misma fase y lo reclasifica. |
+| `update.status` | exception | Auto-actualización (0.8.1): la CLI lo muestra con `segmenta update status`; la página «Actualizaciones» de Preferencias llega en el PR de GUI de la misma fase y lo reclasifica. |
 | `vpn.status` | gui | Píldora VPN de la cabecera. |
