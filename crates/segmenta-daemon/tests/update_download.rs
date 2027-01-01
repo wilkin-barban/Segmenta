@@ -169,6 +169,20 @@ fn a_found_release_is_downloaded_verified_and_staged() {
     }
     assert_eq!(status["phase"], "ready", "status: {status}");
     assert_eq!(status["ready_version"], "99.0.0");
+
+    // The rollback kit is best-effort and can land a moment after the phase
+    // turns ready (a later check can flip the phase from the staged marker
+    // while the kit is still downloading): wait for its file, then assert
+    // on it and on its history event at full strength.
+    let current = status["current_version"].as_str().unwrap().to_string();
+    let updates = daemon.base.join("state/segmenta/updates");
+    let kit_path = updates.join(format!("rollback/segmenta-{current}.deb"));
+    let kit_deadline = Instant::now() + Duration::from_secs(20);
+    while !kit_path.exists() && Instant::now() < kit_deadline {
+        std::thread::sleep(Duration::from_millis(100));
+        status = daemon.status();
+    }
+    assert!(kit_path.exists(), "the rollback kit never landed");
     let events: Vec<&str> = status["history"]
         .as_array()
         .unwrap()
@@ -181,10 +195,9 @@ fn a_found_release_is_downloaded_verified_and_staged() {
 
     // The staged package is the payload, byte for byte, and the rollback kit
     // holds the running version's package beside it.
-    let updates = daemon.base.join("state/segmenta/updates");
     let staged = std::fs::read(updates.join("segmenta-99.0.0.deb")).unwrap();
     assert_eq!(staged, PAYLOAD);
-    let kit = std::fs::read(updates.join("rollback/segmenta-0.8.0.deb")).unwrap();
+    let kit = std::fs::read(&kit_path).unwrap();
     assert_eq!(kit, PAYLOAD);
 
     // Apply accepts the staged update and moves the phase on.
