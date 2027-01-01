@@ -101,19 +101,21 @@ sólo después de que el daemon demuestra que tiene los bytes.
 
 ## Instalación
 
-**Estado de v0.7.0:** suma los controles en la ventana para VPN (con píldora de estado),
-emparejamiento remoto con QR, suscripciones RSS y paquetes con acciones colectivas, más el foco
-del buscador al hacer clic en la lupa. La gestión del límite global y las hipótesis de
-pausa/reanudación de torrent y medios quedan diferidas; el reintento de captura no tiene cobertura
-determinista de timeout.
+**Estado de v0.8.0:** captura y hosters resueltos en casa (extractores nativos, FTP/FTPS
+segmentado, captura masiva y Link Grabber), control remoto por HTTPS con un token por
+dispositivo, y el programa de mejora integral empaquetado: vídeo con cookies del navegador,
+subtítulos e idioma de audio; categorías con carpeta propia; refresco de enlace caducado;
+estadísticas locales; edición de feeds RSS; selección de archivos de torrent con aviso de
+colisiones; Papelera XDG y contraseñas recordadas al extraer. La suplantación TLS sigue
+como seam y reproducir mientras descarga queda en decisión aparte.
 
 ### Opción recomendada: Release `.deb`
 
 Descargá el paquete desde la
-[Release v0.7.0](https://github.com/wilkin-barban/Segmenta/releases/tag/v0.7.0), luego:
+[Release v0.8.0](https://github.com/wilkin-barban/Segmenta/releases/tag/v0.8.0), luego:
 
 ```bash
-sudo apt install ./segmenta_0.7.0-1_amd64.deb
+sudo apt install ./segmenta_0.8.0-1_amd64.deb
 systemctl --user daemon-reload
 systemctl --user enable --now segmenta.socket
 segmenta hello
@@ -297,7 +299,8 @@ en una sola vista; estos son los enlaces directos:
 
 | Versión | Publicación | Release | Notas |
 | --- | --- | --- | --- |
-| **0.7.0** (última) | 2026-11-25 | [Release](https://github.com/wilkin-barban/Segmenta/releases/tag/v0.7.0) | [Notas](packaging/release-notes-0.7.0.md) |
+| **0.8.0** (última) | 2027-01-01 | [Release](https://github.com/wilkin-barban/Segmenta/releases/tag/v0.8.0) | [Notas](packaging/release-notes-0.8.0.md) |
+| 0.7.0 | 2026-11-25 | [Release](https://github.com/wilkin-barban/Segmenta/releases/tag/v0.7.0) | [Notas](packaging/release-notes-0.7.0.md) |
 | 0.6.0 | 2026-11-24 | [Release](https://github.com/wilkin-barban/Segmenta/releases/tag/v0.6.0) | [Notas](packaging/release-notes-0.6.0.md) |
 | 0.5.0 | 2026-11-24 | [Release](https://github.com/wilkin-barban/Segmenta/releases/tag/v0.5.0) | [Notas](packaging/release-notes-0.5.0.md) |
 | 0.4.0 | 2026-11-24 | [Release](https://github.com/wilkin-barban/Segmenta/releases/tag/v0.4.0) | [Notas](packaging/release-notes-0.4.0.md) |
@@ -315,6 +318,9 @@ en una sola vista; estos son los enlaces directos:
 
 ## Estado y límites
 
+- **v0.8.0**: programa de mejora integral empaquetado — vídeo con cookies y subtítulos,
+  categorías, refresco de enlace, estadísticas, RSS editable y torrents a la carta;
+  ver [`CHANGELOG.md`](CHANGELOG.md).
 - **v0.7.0**: controles en la ventana para VPN, emparejamiento remoto con QR, suscripciones RSS
   y paquetes, más el foco del buscador; ver [`docs/gui-controls.md`](docs/gui-controls.md).
 - **v0.6.0**: buscador arreglado, paquetes en la ventana, Debrid transparente, VPN con kill
