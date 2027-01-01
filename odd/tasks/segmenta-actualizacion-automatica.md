@@ -111,3 +111,19 @@ la extensión en el navegador.
   del fichero de resultado, lib del daemon (64) e inventario en verde; clippy
   limpio. El ayudante real (root, dpkg de verdad) se ejercita en la siembra y el
   ensayo sobre la máquina de Wilkin, como manda la decisión 8.
+- PR 4 (GUI): rama `feat/update-gui`. Cartel `adw::Banner` sobre el contenido
+  (versión ofrecida, progreso de descarga o «instalando») cuyo botón abre el
+  diálogo de novedades: el cuerpo de la release convertido a Pango con un
+  subconjunto conservador (títulos, listas, negritas, cursivas, código y
+  enlaces; las tablas se degradan a líneas y el HTML se escapa), enlace «ver
+  en GitHub» de repliegue y botones «Actualizar ahora» (`update.apply`) y
+  «Ahora no» (`update.postpone`). Página «Actualizaciones» en Preferencias:
+  estado, «Buscar ahora», interruptor de chequeo automático (ajuste
+  `update_auto_check`), «Saltar esta versión» e historial localizado. Toast
+  tras una instalación confirmada que ofrece abrir la carpeta de la extensión
+  para recargarla, y relanzamiento de la GUI cuando `system.hello` anuncia una
+  versión del daemon distinta de la conocida. El inventario IPC reclasifica
+  los cinco métodos `update.*` a `gui`. Queda documentado en
+  `packaging/release-notes-guide.md` que el cuerpo de la GitHub Release ES el
+  texto «qué hay de nuevo» que la app muestra, con su fuente
+  (`packaging/release-notes-<versión>.md`) y su formato.

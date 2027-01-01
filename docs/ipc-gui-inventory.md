@@ -88,9 +88,9 @@ excepciones justificadas.
 | `torrent.add` | gui | Diálogo de alta, tipo Torrent (un magnet o un `.torrent` siempre es torrent) (Fase 3). |
 | `torrent.probe` | exception | El sondeo ocurre dentro de `torrent.add` al dar de alta; el sondeo suelto es una comprobación previa de CLI/API. |
 | `torrent.status` | exception | El estado de un torrent es el de su descarga: la GUI usa la vista unificada `download.list`/`download.status`. |
-| `update.apply` | exception | Auto-actualización (0.8.1): el botón «Actualizar ahora» del cartel llega en el PR de GUI de la misma fase y lo reclasifica; la CLI no lo ofrece porque instalar es un gesto de la aplicación. |
-| `update.check_now` | exception | Auto-actualización (0.8.1): la CLI lo ofrece con `segmenta update check`; el cartel y la página «Actualizaciones» de Preferencias llegan en el PR de GUI de la misma fase y lo reclasifican. |
-| `update.postpone` | exception | Auto-actualización (0.8.1): la CLI lo ofrece con `segmenta update postpone`; el botón «Ahora no» del cartel llega en el PR de GUI de la misma fase y lo reclasifica. |
-| `update.skip` | exception | Auto-actualización (0.8.1): la CLI lo ofrece con `segmenta update skip`; el botón «Saltar esta versión» de Preferencias llega en el PR de GUI de la misma fase y lo reclasifica. |
-| `update.status` | exception | Auto-actualización (0.8.1): la CLI lo muestra con `segmenta update status`; la página «Actualizaciones» de Preferencias llega en el PR de GUI de la misma fase y lo reclasifica. |
+| `update.apply` | gui | El botón «Actualizar ahora» del diálogo de novedades de la ventana principal. |
+| `update.check_now` | gui | El botón «Buscar ahora» de la página «Actualizaciones» de Preferencias. |
+| `update.postpone` | gui | El botón «Ahora no» del diálogo de novedades de la ventana principal. |
+| `update.skip` | gui | El botón «Saltar esta versión» de la página «Actualizaciones» de Preferencias. |
+| `update.status` | gui | La ventana principal (cartel) y la página «Actualizaciones» de Preferencias lo piden y lo pintan. |
 | `vpn.status` | gui | Píldora VPN de la cabecera. |

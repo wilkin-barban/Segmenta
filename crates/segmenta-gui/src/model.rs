@@ -1030,6 +1030,9 @@ pub struct Settings {
     /// Preferred audio language; empty is no preference.
     #[serde(default)]
     pub video_audio_lang: String,
+    /// Whether the daemon checks for a newer Segmenta on its own (0.8.1).
+    #[serde(default = "default_true")]
+    pub update_auto_check: bool,
 }
 
 impl Settings {
