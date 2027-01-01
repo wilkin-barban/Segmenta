@@ -1,9 +1,11 @@
 # Segmenta 0.8.0
 
-Captura, hosters y control remoto. Los enlaces que antes había que bajar a mano ahora se
-resuelven solos, el control remoto viaja cifrado y cada teléfono emparejado se puede revocar
-por separado. La versión instalada **sigue siendo 0.7.0** hasta que este documento se publique:
-no hay tag ni release todavía.
+Captura, hosters y control remoto, más el programa de mejora integral. Los enlaces que
+antes había que bajar a mano ahora se resuelven solos, el control remoto viaja cifrado y
+cada teléfono emparejado se puede revocar por separado; y sobre esa base, la ventana gana
+el vídeo con sesión, las categorías, los torrents a la carta, el RSS editable y las
+estadísticas locales. La base de datos y los ajustes de v0.7.0 se conservan; las
+migraciones son aditivas.
 
 ## Extractores nativos
 
@@ -56,10 +58,77 @@ descubre recién al abrirlo.
 - **Un token por dispositivo** y **códigos de emparejamiento** de ocho dígitos, un solo uso, diez
   minutos y cinco intentos. Revocar un teléfono no desconecta a los demás.
 
+## Vídeo con sesión y en tu idioma
+
+Las descargas de vídeo pueden usar las **cookies de tu navegador** (o de un archivo) para los
+sitios que piden sesión o ponen control anti-bot, con página propia en Preferencias. Los
+subtítulos se descargan o se incrustan en el mp4, el idioma de audio preferido manda en el
+selector de formato, y los errores de yt-dlp se explican en lenguaje claro —anti-bot,
+geo-bloqueo, vídeo privado— en vez de volcar la salida cruda.
+
+## Categorías con carpeta propia
+
+Cada tipo de descarga puede tener su categoría con su carpeta: lo que entra como vídeo,
+audio, archivo o torrent cae donde le toca sin moverlo a mano después.
+
+## Enlaces que caducan
+
+Cuando el enlace de una descarga caduca, la tarea puede **refrescar la URL** y seguir donde
+iba, en lugar de empezar de cero con una alta nueva.
+
+## Torrents a la carta
+
+Al añadir un torrent se eligen los archivos que interesan, con **aviso si dos archivos
+chocan en el mismo nombre**, y la descarga secuencial tiene su interruptor. Los feeds RSS
+ya pueden mover torrents, no solo descargas HTTP/HTTPS.
+
+## RSS que se edita
+
+El panel de suscripciones ya edita los feeds —nombre, URL, filtro y destino— sin perder el
+historial de lo ya visto. Es la limitación que v0.7.0 declaraba y esta release la cierra.
+
+## Estadísticas locales
+
+La ventana muestra las estadísticas de uso de la propia máquina —sin cuentas ni envío de
+datos—: cuánto se ha descargado, por dónde y con qué resultado.
+
+## Archivos protegidos y papelera
+
+Al extraer archivos con contraseña, las últimas contraseñas usadas se ofrecen de nuevo
+(MRU) en vez de teclearlas cada vez. Y lo que la aplicación elimina va a la **Papelera**
+del escritorio (XDG), recuperable, no a un borrado definitivo.
+
+## Extensión más honesta
+
+La extensión pide solo los permisos que de verdad usa —salen `scripting` y `activeTab`—,
+su popup muestra el error real cuando el daemon no responde en vez de una lista vacía, y
+la detección del Firefox empaquetado de Ubuntu (Snap) ya no ofrece un host incompatible.
+
+## Fiabilidad
+
+- El emparejamiento remoto ya no puede dejar su certificado a medias si dos arranques
+  coinciden generándolo.
+- Una notificación del daemon que llega a mitad de una respuesta ya no corrompe esa
+  respuesta en la GUI, la CLI o el host de la extensión (empalme de marcos IPC).
+
+## Instalación
+
+```bash
+sudo apt install ./segmenta_0.8.0-1_amd64.deb
+systemctl --user daemon-reload
+systemctl --user enable --now segmenta.socket
+segmenta hello
+```
+
 ## Notas
 
-- La versión sigue en **0.7.0**: este documento se publica cuando se decida cortar la release.
 - DoT sigue sin estar incluido en este build y devuelve un error que lo dice; PAC no aplica
   porque evaluarlo requiere un intérprete de JavaScript que el proyecto no incorpora.
 - La suplantación TLS (perfil `chrome`) continúa como *seam* sin C++: se rechaza con un error
   que nombra la feature faltante.
+
+## Limitaciones conocidas
+
+- La sección de paquetes lista y acciona, pero no filtra la lista de descargas por paquete.
+- Reproducir mientras descarga, blocklists y trackers de torrent y la geolocalización
+  quedan fuera de esta release, en decisión aparte.

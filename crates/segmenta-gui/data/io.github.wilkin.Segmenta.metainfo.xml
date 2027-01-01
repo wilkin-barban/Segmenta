@@ -41,6 +41,11 @@
     <control>touch</control>
   </supports>
   <releases>
+    <release version="0.8.0" date="2027-01-01">
+      <description>
+        <p>Packages the improvement program since 0.7.0: browser cookies, subtitles and audio language for video, categories with their own folder, expired-link refresh, local statistics, editable RSS feeds, torrent file selection, and IPC framing reliability.</p>
+      </description>
+    </release>
     <release version="0.7.0" date="2026-11-25">
       <description>
         <p>Adds window controls for the network and automation features: VPN state, remote pairing with QR, RSS subscriptions, and fixes the search focus.</p>

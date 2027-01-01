@@ -5,6 +5,35 @@ Todos los cambios notables de Segmenta se documentan en este archivo.
 El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y el proyecto usa
 [Versionado semántico](https://semver.org/lang/es/).
 
+## [0.8.0] - 2027-01-01
+
+### Added
+
+- Extractores nativos para Google Drive, MediaFire, Rapidgator, Internet Archive, Gofile, GitHub releases y Hugging Face: el enlace compartido se resuelve al archivo real, con SHA-256 cuando el servicio lo publica, y un fallo con motivo en vez de guardar la página HTML.
+- Descarga FTP y FTPS con el motor de segmentos: TLS explícito e implícito, reanudación validada con MDTM y canal de datos al host de control.
+- Captura masiva: patrones con rangos, rastreo de carpetas «Index of», listado de ZIP remoto por Range y Link Grabber que enseña qué encola y qué rechaza, con el motivo, antes de encolar.
+- Control remoto por HTTPS con certificado local y huella SHA-256, página móvil embebida, un token por dispositivo y códigos de emparejamiento de ocho dígitos de un solo uso.
+- Categorías por tipo con carpeta propia: cada categoría manda sus descargas a su carpeta.
+- Refresco de enlace caducado: la tarea renueva la URL y continúa sin empezar de cero.
+- Estadísticas locales de descargas, calculadas en la propia máquina.
+- Edición de suscripciones RSS en el panel: nombre, URL, filtro y destino, conservando el historial de vistos.
+- Selección de archivos al añadir un torrent, con aviso de colisiones de nombre, y descarga secuencial con interruptor; los feeds RSS ya pueden mover torrents.
+- Contraseñas recordadas (MRU) al extraer archivos protegidos, y envío a la Papelera del escritorio (XDG) de lo que la aplicación elimina.
+- Vídeo con cookies del navegador o de archivo, subtítulos descargados o incrustados, idioma de audio preferido y errores de yt-dlp explicados; página «Video» en Preferencias.
+- Alta por tipos en la ventana —archivo, vídeo o audio, torrent y galería— y pantalla para las capacidades del daemon que no la tenían.
+
+### Fixed
+
+- La extensión pide solo los permisos que usa (salen `scripting` y `activeTab`), su popup muestra el error real cuando el daemon no responde en vez de una lista vacía, y la detección del Firefox Snap de Ubuntu ya no ofrece un host incompatible.
+- El certificado del control remoto ya no puede quedar a medias si dos arranques coinciden generándolo.
+- Una notificación del daemon a mitad de una respuesta ya no corrompe la respuesta en curso en la GUI, la CLI, el MCP ni el host de la extensión.
+
+### Limitaciones conocidas
+
+- La suplantación TLS (perfil `chrome`) sigue como seam: el ajuste se rechaza al guardarlo, con su motivo, porque el build no incluye BoringSSL.
+- La sección de paquetes no filtra la lista de descargas por paquete.
+- Reproducir mientras descarga, blocklists/trackers y geolocalización quedan fuera, en decisión aparte.
+
 ## [0.7.0] - 2026-11-25
 
 ### Added
