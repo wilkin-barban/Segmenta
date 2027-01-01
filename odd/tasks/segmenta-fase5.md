@@ -324,6 +324,87 @@ pinta casillas y avisos, y la confirmación aparece solo con colisiones.
   fuera y por qué.
 - Sin CHANGELOG ni release: eso es la Fase 6.
 
-## Nota de cierre
+## Nota de cierre (31/12/2026 — fase integrada)
 
-_(Se escribe al integrar el último ítem, con la evidencia del run final.)_
+Los ocho ítems están integrados en `main`, cada uno con su PR mergeado tras un CI
+completo en verde (los tres jobs ejecutados en cada PR):
+
+| Ítem | PR | Merge |
+|---|---|---|
+| Ficha de la fase | #8 | `746a296` |
+| 5 — Edición de feeds RSS (cierra T13) | #9 | `47ffa01` |
+| 6+7 — Papelera XDG y contraseñas MRU (cierran T9 y T8) | #10 | `d3a7f82` |
+| 8+9 — Selección de archivos y propiedad estricta (cierran T10 y la propiedad de T12) | #11 | `4321a0a` |
+| 1 — Categorías por tipo con carpeta propia | #12 | `a5f6d6a` |
+| 4 — Estadísticas locales | #13 | `a0aa111` |
+| 2 — Refresco de enlace caducado | #14 | `91f9ac9` |
+
+Migraciones aditivas de la fase: `SCHEMA_VERSION` 12 → **15** (v13
+`password_required`, v14 `category`, v15 `source_url` + `refresh_count`).
+Errores tipados nuevos: `ERR_EXTRACT_PASSWORD` (1087), `ERR_FILE_COLLISION`
+(1088) y `ERR_REFRESH_UNCHANGED` (1089); métodos IPC nuevos: `rss.feed.update`,
+`download.extract_password`, `stats.summary` y `download.refresh`, todos en el
+inventario.
+
+**Evidencia final:** la suite local completa sobre el árbol final —idéntico al de
+`main` tras el último merge, comprobado por hash de árbol—: workspace **839
+pasados / 0 fallos** y GUI bajo Xvfb **151 pasados / 0 fallos**; el run final de
+`main` (53085337229, sobre `91f9ac9`) completo en **success** (`gates` ✓,
+`package` ✓, `clean-install` ✓). La base real de Wilkin quedó intacta (SHA-256
+`f7f50012…` antes y después de toda la fase) y su daemon real no se tocó.
+
+**Decisiones tomadas al implementar que conviene conocer:**
+
+1. **RSS: el alta se endureció para igualar a la edición.** La ficha pedía «la
+   misma validación del alta», pero el alta clampaba el intervalo en silencio y
+   no validaba el filtro; ahora alta y edición rechazan con error de parámetros
+   lo fuera de rango o inutilizable (intervalo 5–1440, filtro con alternativas
+   válidas, URL http/https, destino absoluto). Es un cambio de comportamiento
+   de `rss.feed.add`, documentado en el PR #9.
+2. **Hallazgo real arreglado de paso (PR #10):** `unzip` recibía
+   `-P<password>` tras el `-d` y lo trataba como patrón de fichero: la
+   extracción de ZIP cifrados por la vía `unzip` **nunca abría** (exit 11). La
+   contraseña va ahora con las opciones, antes del archivo, en `unzip` y `7z`.
+3. **`extract_remove_source` no tiene fila en Preferencias** en la GUI actual:
+   no había texto de ajuste que reescribir ahí; la redacción «a la papelera,
+   nunca borrado» vive en la documentación del ajuste
+   (`docs/mcp-and-automation.md`).
+4. **Categorías:** las claves heredadas de `category_dirs` no se validan contra
+   el conjunto fijo (una clave desconocida nunca coincide y ningún
+   `settings.update` ajeno puede empezar a fallar por un mapa antiguo); la
+   validación estricta vive en el parámetro `category` de las altas. Con
+   `destination_dir` explícito y el interruptor encendido, la categoría sí
+   queda registrada en la tarea: lo que gana el destino explícito es la carpeta.
+5. **Refresco, límite de verificación declarado:** el completado extremo a
+   extremo tras el refresco está probado en la vía genérica de redirecciones
+   (reanuda desde el byte 100 000 y el contenido final cuadra byte a byte). En
+   la vía Debrid está probado hasta la sustitución (parcial real → 410 → tarea
+   `pending` con enlace nuevo, `refresh_count` 1 y bytes/segmentos intactos),
+   porque los enlaces Debrid son `https` por contrato y el motor verifica TLS
+   contra las raíces públicas: ningún servidor local hermético puede servirlos.
+   Es el mismo tipo de límite que el «sin proveedor real» de fases anteriores.
+6. **Torrents:** `only_files` se verificó por el contrato (unitarios sobre la
+   construcción de `AddTorrentOptions` y persistencia vía `torrent.status`), no
+   con una descarga real con selección parcial contra pares: el arnés de
+   torrents no llega al motor con altas reales.
+
+**Intermitente detectado (fuera del alcance, decisión pendiente):** el test
+`editing_a_feed_changes_its_fields_and_keeps_its_seen_history` (del PR #9)
+falló una vez en el run de `main` tras el PR #12 (53068699580) con un
+`PARSE_ERROR` del daemon —el marco de la petición llegó empalmado: `invalid
+type: string ","`— y una vez en local bajo carga extrema de la máquina durante
+el frente de torrents; pasó en los CI de los PR #9, #13 y #14, en los runs de
+`main` tras el #13 y el final, y en toda repetición aislada (7/7). La firma
+apunta a una carrera de empalme de marcos en el camino test/IPC, sin
+diagnosticar. Queda registrado como se registró el flake de `remote.rs` en el
+PR #6 —que resultó ser un defecto real de producción—: si reaparece, merece su
+frente de diagnóstico propio. Relacionado y solo local: el test de capturas de
+la GUI (`screenshots_are_written_for_both_themes`) falla en esta máquina bajo
+carga, idéntico sobre `main` sin tocar (comprobado dos veces); en CI pasa. Es
+de entorno, no de esta fase.
+
+**Lo que quedó fuera, como se aprobó:** espejos verificados (A2) y
+`segmenta torrent create` (B4c), excluidos; «reproducir mientras descarga»
+(B4b), blocklists y trackers (T11), la señal de finalización Debrid (T5) y la
+geolocalización (A5), en decisión aparte. Sin CHANGELOG ni release: la Fase 6
+(0.8.0) queda intacta como siguiente paso del programa.
