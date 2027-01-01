@@ -57,6 +57,16 @@ const ERR_EXTRACT_PASSWORD: i64 = 1087;
 /// items 8+9). Next free code of the RPC error series after 1087.
 const ERR_FILE_COLLISION: i64 = 1088;
 
+/// `download.refresh` (and the automatic path) obtained no new link for a
+/// task (Fase 5, item 2): the re-resolution returned the current link and
+/// the redirect chain ends where it started. The task is left exactly as
+/// it was. Next free code of the RPC error series after 1088.
+const ERR_REFRESH_UNCHANGED: i64 = 1089;
+
+/// Automatic refreshes a single task may get (Fase 5, item 2): after the
+/// third one a 410/404 is a firm failure, not another re-resolution.
+const AUTO_REFRESH_LIMIT: u32 = 3;
+
 /// Hard ceiling the engine accepts, used to clamp a stored per-site value.
 const CONNECTION_CEILING: usize = 128;
 
@@ -642,6 +652,8 @@ impl Manager {
             scheduled_at: record.scheduled_at.clone(),
             password_required: record.password_required,
             category: record.category.clone(),
+            source_url: record.source_url.clone(),
+            refresh_count: record.refresh_count,
         }
     }
 
@@ -680,6 +692,15 @@ impl Manager {
             params.url.clone()
         } else {
             self.debrid_auto_resolve(&params.url).await
+        };
+        // Provenance for the link refresh (Fase 5, item 2): when the
+        // resolution changed the link, the original is kept as
+        // `source_url` so a signed link that expires can be re-resolved.
+        // A direct add (or `direct: true`) has nothing to re-resolve.
+        let source_url = if effective != params.url {
+            Some(params.url.clone())
+        } else {
+            None
         };
         let url = url::Url::parse(&effective)
             .map_err(|err| RpcError::invalid_params(format!("invalid url: {err}")))?;
@@ -808,6 +829,8 @@ impl Manager {
             scheduled_at: scheduled_at.clone(),
             password_required: false,
             category,
+            source_url,
+            refresh_count: 0,
         };
         // Write the secret first: if there is no keyring the caller gets 1031 and no
         // task is created, so the sensitive header is never silently dropped.
@@ -951,6 +974,14 @@ impl Manager {
         let (headers, sensitive) = self.request_headers(task_id)?;
         http.headers = headers;
         http.sensitive_headers = sensitive;
+        // Snapshot for the automatic link refresh (Fase 5, item 2): if
+        // this run fails with ERR_RESOURCE_GONE, the completion path below
+        // re-resolves with these accounts and this HTTP configuration.
+        let refresh_ctx = RefreshContext {
+            debrid_http: std::sync::Arc::clone(&self.debrid_http),
+            candidates: self.debrid_candidates().unwrap_or_default(),
+            http: http.clone(),
+        };
         let cfg = EngineConfig {
             connections: http
                 .rule
@@ -1018,7 +1049,21 @@ impl Manager {
             let outcome = engine.await.unwrap_or_else(|err| TaskOutcome::Failed {
                 error: CoreError::Network(format!("engine task panicked: {err}")),
             });
-            finish_task(&store, &bus, &secrets, &progress, &id, outcome).await;
+            // The automatic refresh hook (Fase 5, item 2) lives here, in
+            // the task's own completion path — not in `finish_task`, which
+            // is a free function without access to the manager's Debrid
+            // accounts, and not in the event loop, which must never block
+            // on a provider call. A refreshed task is already `pending`
+            // when this returns, and the scheduler wake below retakes it
+            // through the normal queue gate.
+            let refreshed = matches!(
+                &outcome,
+                TaskOutcome::Failed { error } if error.code() == 1022
+            ) && auto_refresh_on_gone(&store, &bus, &progress, &id, &refresh_ctx)
+                .await;
+            if !refreshed {
+                finish_task(&store, &bus, &secrets, &progress, &id, outcome).await;
+            }
             // The slot is free now: drop the in-flight entry before waking the queue
             // path, which reads it to decide how many tasks still fit, and wake the
             // scheduler instead of waiting for the next tick.
@@ -1387,6 +1432,78 @@ impl Manager {
         );
         tracing::info!(task_id = %task_id, bytes, "download.keep");
         self.status_download(task_id)
+    }
+
+    /// `download.refresh`: get a new link for a failed or paused task
+    /// (Fase 5, item 2), with the same routine the automatic path uses.
+    ///
+    /// On success the task is `pending` again and retaken through the
+    /// normal queue gate, exactly like `download.resume`; its downloaded
+    /// bytes, segments and validators are untouched, so the engine
+    /// resumes where it stopped when the new link serves the same file.
+    /// When no path produces a new link the answer is the typed
+    /// `ERR_REFRESH_UNCHANGED` (1089) and the task is left as it was.
+    async fn refresh_task(&self, task_id: &str) -> Result<Value, RpcError> {
+        let record = self
+            .store
+            .get(task_id)
+            .map_err(store_error)?
+            .ok_or_else(|| RpcError::task_not_found(task_id))?;
+        match record.status {
+            DownloadStatus::Failed | DownloadStatus::Paused => {}
+            other => {
+                return Err(RpcError::new(
+                    1003,
+                    "TASK_NOT_REFRESHABLE",
+                    format!(
+                        "task `{task_id}` is {} and cannot be refreshed",
+                        other.as_str()
+                    ),
+                ));
+            }
+        }
+        let candidates = self.debrid_candidates()?;
+        let mut http = self.http_config(&record.url)?;
+        let (headers, sensitive) = self.request_headers(task_id)?;
+        http.headers = headers;
+        http.sensitive_headers = sensitive;
+        let Some(new_url) =
+            find_refreshed_url(&*self.debrid_http, &candidates, &http, &record).await
+        else {
+            return Err(RpcError::new(
+                ERR_REFRESH_UNCHANGED,
+                "ERR_REFRESH_UNCHANGED",
+                "no new link could be obtained for this task",
+            ));
+        };
+        self.store
+            .apply_refresh(task_id, &new_url)
+            .map_err(store_error)?;
+        self.store
+            .set_status(task_id, DownloadStatus::Pending, None)
+            .map_err(store_error)?;
+        self.publish_state(
+            task_id,
+            record.status.as_str(),
+            "pending",
+            Some(json!({ "reason": "link_refreshed", "refresh_count": record.refresh_count + 1 })),
+        );
+        tracing::info!(task_id = %task_id, refresh_count = record.refresh_count + 1, "download.refresh");
+        // Retaken like a resume: the queue gate (window and free slots)
+        // decides whether it starts now or waits as pending.
+        self.start_pending_for_queue(&record.queue_name)?;
+        let status = self
+            .store
+            .get(task_id)
+            .map_err(store_error)?
+            .map(|record| record.status.as_str().to_string())
+            .unwrap_or_else(|| "pending".to_string());
+        Ok(json!({
+            "task_id": task_id,
+            "status": status,
+            "url": new_url,
+            "refresh_count": record.refresh_count + 1,
+        }))
     }
 
     async fn pause_task(&self, task_id: &str) -> Result<Value, RpcError> {
@@ -2293,42 +2410,12 @@ impl Manager {
                 DebridError::Unsupported("no provider configured")
             }));
         }
-        let mut last: Option<DebridError> = None;
-        for (provider, token) in candidates {
-            match segmenta_core::debrid::resolve_with(&*self.debrid_http, provider, &token, link)
-                .await
-            {
-                Ok(resolved) => {
-                    return Ok(json!({ "link": resolved, "provider": provider.as_str() }))
-                }
-                // These mean "this account cannot do it": another one may.
-                Err(
-                    error @ (DebridError::LinkUnavailable
-                    | DebridError::QuotaExceeded
-                    | DebridError::Unreachable
-                    | DebridError::AccountNotPremium
-                    | DebridError::Unauthorized),
-                ) => {
-                    tracing::warn!(
-                        provider = provider.as_str(),
-                        error = error.code(),
-                        "debrid account skipped"
-                    );
-                    last = Some(error);
-                }
-                // A provider that answers outside its contract is not a reason to give up,
-                // but it is not silently ignored either.
-                Err(error) => {
-                    tracing::warn!(
-                        provider = provider.as_str(),
-                        error = error.code(),
-                        "debrid provider answered unexpectedly"
-                    );
-                    last = Some(error);
-                }
+        match debrid_resolve_link(&*self.debrid_http, &candidates, link).await {
+            Ok((resolved, provider)) => {
+                Ok(json!({ "link": resolved, "provider": provider.as_str() }))
             }
+            Err(error) => Err(debrid_error(error)),
         }
-        Err(debrid_error(last.unwrap_or(DebridError::LinkUnavailable)))
     }
 
     /// Enabled accounts in priority order, each with its token.
@@ -3338,6 +3425,8 @@ fn blank_record(file: &std::path::Path, url: &str, queue: &str) -> DownloadRecor
         scheduled_at: None,
         password_required: false,
         category: None,
+        source_url: None,
+        refresh_count: 0,
     }
 }
 
@@ -3417,6 +3506,8 @@ impl crate::debrid_torrent_job::DownloadSink for ProductionDownloadSink {
             scheduled_at: None,
             password_required: false,
             category: None,
+            source_url: None,
+            refresh_count: 0,
         };
         self.store
             .insert_download(&record)
@@ -3840,6 +3931,142 @@ fn handle_event(
             );
         }
     }
+}
+
+/// What the automatic refresh needs, snapshotted when a task starts: the
+/// Debrid accounts and the HTTP configuration the engine itself uses for
+/// this task's URL (per-site rule and stored headers included), so the
+/// refresh probes exactly the way the download would.
+struct RefreshContext {
+    /// Debrid HTTP layer (the fake one in tests).
+    debrid_http: std::sync::Arc<dyn segmenta_core::debrid::DebridHttp>,
+    /// Enabled Debrid accounts in priority order, with their tokens.
+    candidates: Vec<(Provider, String)>,
+    /// HTTP configuration of the task's URL, headers included.
+    http: HttpConfig,
+}
+
+/// Resolve `link` with the first account that can, in priority order.
+///
+/// Shared by `debrid.resolve`/`download.add` (through
+/// [`Manager::debrid_resolve`]) and by the link refresh, so every path
+/// tries the accounts the same way and a dead account never blocks one
+/// that could serve.
+async fn debrid_resolve_link(
+    http: &dyn segmenta_core::debrid::DebridHttp,
+    candidates: &[(Provider, String)],
+    link: &str,
+) -> Result<(String, Provider), DebridError> {
+    let mut last: Option<DebridError> = None;
+    for (provider, token) in candidates {
+        match segmenta_core::debrid::resolve_with(http, *provider, token, link).await {
+            Ok(resolved) => return Ok((resolved, *provider)),
+            Err(error) => {
+                tracing::warn!(
+                    provider = provider.as_str(),
+                    error = error.code(),
+                    "debrid account skipped"
+                );
+                last = Some(error);
+            }
+        }
+    }
+    Err(last.unwrap_or(DebridError::LinkUnavailable))
+}
+
+/// The single refresh routine of Fase 5, item 2: a new link for `record`,
+/// or `None` when no path produces one.
+///
+/// First path: when the task kept its `source_url`, re-resolve it through
+/// Debrid; only an `https` link different from the current one counts.
+/// Second path (no `source_url`, or the first one produced nothing):
+/// follow the redirect chain of the current link with the probe — which
+/// revalidates every hop against the SSRF guard — and take its final URL
+/// only when it differs. The caller substitutes with
+/// [`Store::apply_refresh`], which leaves segments and validators intact.
+async fn find_refreshed_url(
+    debrid_http: &dyn segmenta_core::debrid::DebridHttp,
+    candidates: &[(Provider, String)],
+    http: &HttpConfig,
+    record: &DownloadRecord,
+) -> Option<String> {
+    if let Some(source) = &record.source_url {
+        if let Ok((link, _provider)) = debrid_resolve_link(debrid_http, candidates, source).await {
+            if link.starts_with("https://") && link != record.url {
+                return Some(link);
+            }
+        }
+    }
+    let parsed = url::Url::parse(&record.url).ok()?;
+    if let Ok(segmenta_core::probe::ProbeOutcome::Ready(info)) =
+        segmenta_core::probe::probe(http, &parsed).await
+    {
+        let final_url = info.final_url.to_string();
+        if final_url != record.url {
+            return Some(final_url);
+        }
+    }
+    None
+}
+
+/// The automatic refresh of Fase 5, item 2, run from the completion path
+/// of a direct download that failed with `ERR_RESOURCE_GONE` (1022).
+///
+/// Returns `true` when the task got a new link and is `pending` again —
+/// the caller then skips the failure bookkeeping and the scheduler wake
+/// that follows retakes the task through the normal queue gate. Any other
+/// outcome (no `source_url`, the cap of [`AUTO_REFRESH_LIMIT`] reached, or
+/// no new link) returns `false` and the task fails with its original
+/// 1022. The 403/`ERR_AUTH_REQUIRED` pause never reaches this function:
+/// its contract is "check your credentials", not "resolve again".
+async fn auto_refresh_on_gone(
+    store: &Arc<Store>,
+    bus: &Arc<EventBus>,
+    progress: &Arc<Mutex<HashMap<String, ProgressSnapshot>>>,
+    task_id: &str,
+    ctx: &RefreshContext,
+) -> bool {
+    let Ok(Some(record)) = store.get(task_id) else {
+        return false;
+    };
+    if record.download_type != "direct"
+        || record.source_url.is_none()
+        || record.refresh_count >= AUTO_REFRESH_LIMIT
+    {
+        return false;
+    }
+    let Some(new_url) =
+        find_refreshed_url(&*ctx.debrid_http, &ctx.candidates, &ctx.http, &record).await
+    else {
+        return false;
+    };
+    if store.apply_refresh(task_id, &new_url).is_err()
+        || store
+            .set_status(task_id, DownloadStatus::Pending, None)
+            .is_err()
+    {
+        return false;
+    }
+    tracing::info!(
+        task_id = %task_id,
+        refresh_count = record.refresh_count + 1,
+        "link refreshed automatically after ERR_RESOURCE_GONE; task is pending again"
+    );
+    progress
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .remove(task_id);
+    bus.publish(
+        "state_changed",
+        Some(task_id),
+        json!({
+            "old_state": "downloading",
+            "new_state": "pending",
+            "reason": "link_refreshed",
+            "refresh_count": record.refresh_count + 1,
+        }),
+    );
+    true
 }
 
 async fn finish_task(
@@ -4704,6 +4931,8 @@ impl Manager {
             scheduled_at: scheduled_at.clone(),
             password_required: false,
             category,
+            source_url: None,
+            refresh_count: 0,
         };
         self.store.insert_download(&record).map_err(store_error)?;
         self.bus.publish(
@@ -4821,6 +5050,8 @@ impl Manager {
             scheduled_at: None,
             password_required: false,
             category,
+            source_url: None,
+            refresh_count: 0,
         };
         self.store.insert_download(&record).map_err(store_error)?;
         self.bus.publish(
@@ -5215,6 +5446,8 @@ impl Manager {
             scheduled_at: None,
             password_required: false,
             category,
+            source_url: None,
+            refresh_count: 0,
         };
 
         self.store.insert_download(&record).map_err(store_error)?;
@@ -5672,6 +5905,11 @@ impl RpcHandler for Manager {
                     let parsed: TaskIdParams = serde_json::from_value(parse(params)?)
                         .map_err(|err| RpcError::invalid_params(err.to_string()))?;
                     self.resume_task(&parsed.task_id)
+                }
+                "download.refresh" => {
+                    let parsed: TaskIdParams = serde_json::from_value(parse(params)?)
+                        .map_err(|err| RpcError::invalid_params(err.to_string()))?;
+                    self.refresh_task(&parsed.task_id).await
                 }
                 "download.cancel" => {
                     let parsed: CancelParams = serde_json::from_value(parse(params)?)
