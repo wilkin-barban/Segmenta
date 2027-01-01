@@ -242,7 +242,10 @@ pub fn notes_dialog(status: &Value, on_action: Rc<dyn Fn(&str)>) -> adw::Dialog 
                 .get("downloaded_bytes")
                 .and_then(Value::as_u64)
                 .unwrap_or(0);
-            let total = status.get("total_bytes").and_then(Value::as_u64).unwrap_or(0);
+            let total = status
+                .get("total_bytes")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
             let percent = if total > 0 {
                 downloaded * 100 / total
             } else {
@@ -314,8 +317,14 @@ mod tests {
         let pango = markdown_to_pango(
             "## Novedades\n\n- Todo **se actualiza** solo.\n- Mira `update.status`.\n\n<script>alert(1)</script>",
         );
-        assert!(pango.contains("<span size=\"large\">Novedades</span>"), "{pango}");
-        assert!(pango.contains("• Todo <b>se actualiza</b> solo."), "{pango}");
+        assert!(
+            pango.contains("<span size=\"large\">Novedades</span>"),
+            "{pango}"
+        );
+        assert!(
+            pango.contains("• Todo <b>se actualiza</b> solo."),
+            "{pango}"
+        );
         assert!(pango.contains("<tt>update.status</tt>"), "{pango}");
         assert!(pango.contains("&lt;script&gt;"), "{pango}");
         assert!(!pango.contains("<script>"), "{pango}");
@@ -323,7 +332,8 @@ mod tests {
 
     #[test]
     fn tables_degrade_to_lines_and_links_become_anchors() {
-        let pango = markdown_to_pango("| A | B |\n|---|---|\n| 1 | 2 |\n\n[Guía](https://example.test/g)");
+        let pango =
+            markdown_to_pango("| A | B |\n|---|---|\n| 1 | 2 |\n\n[Guía](https://example.test/g)");
         assert!(pango.contains("A · B"), "{pango}");
         assert!(pango.contains("1 · 2"), "{pango}");
         assert!(
