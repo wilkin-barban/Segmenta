@@ -1190,6 +1190,52 @@ impl PostprocessLog {
 /// How many post-processing records stay in memory.
 pub const POSTPROCESS_LOG_LIMIT: usize = 256;
 
+/// Totals of `stats.summary` (Fase 5, item 4): task counts by outcome and
+/// the payload bytes of the completed tasks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct StatsTotals {
+    /// Every task in the table, whatever its status.
+    pub downloads: i64,
+    /// Tasks with status `completed`.
+    pub completed: i64,
+    /// Tasks with status `failed`.
+    pub failed: i64,
+    /// Tasks with status `cancelled`.
+    pub cancelled: i64,
+    /// Sum over the completed tasks of `total_bytes` when it exists and
+    /// of `downloaded_bytes` otherwise: the completed payload, in bytes.
+    pub bytes_downloaded: i64,
+}
+
+/// One daily bucket of `stats.summary`: completions of one calendar day.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StatsDay {
+    /// UTC date, `YYYY-MM-DD` (SQLite `date(completed_at)`).
+    pub date: String,
+    /// Tasks completed that day.
+    pub completed: i64,
+    /// Their payload bytes, with the rule of [`StatsTotals::bytes_downloaded`].
+    pub bytes: i64,
+}
+
+/// The whole `stats.summary` answer: totals, counts per status, per
+/// download type and per category (a NULL category counts as `"none"`),
+/// and the daily buckets of the last 30 days: only the days that saw a
+/// completion, oldest first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StatsSummary {
+    /// Outcome totals.
+    pub totals: StatsTotals,
+    /// Count per status present in the table.
+    pub by_status: BTreeMap<String, i64>,
+    /// Count per `download_type` present in the table.
+    pub by_type: BTreeMap<String, i64>,
+    /// Count per category; tasks without one count under `"none"`.
+    pub by_category: BTreeMap<String, i64>,
+    /// Daily completion buckets of the last 30 days, ascending.
+    pub last_30_days: Vec<StatsDay>,
+}
+
 /// The database handle. One connection guarded by a mutex: the daemon issues short
 /// statements, and WAL keeps readers from blocking the writer.
 pub struct Store {
@@ -2685,6 +2731,76 @@ impl Store {
             ],
         )?;
         Ok(changed > 0)
+    }
+
+    /// Aggregate the whole `downloads` table for `stats.summary`
+    /// (Fase 5, item 4). Pure SQL over the local database: no network,
+    /// no file access. Bytes only ever come from completed tasks, as
+    /// `total_bytes` when the size is known and `downloaded_bytes`
+    /// otherwise; failed and cancelled tasks count as tasks, not bytes.
+    pub fn stats_summary(&self) -> Result<StatsSummary> {
+        let conn = self.lock();
+        let totals = conn.query_row(
+            "SELECT COUNT(*),
+                    COALESCE(SUM(status = 'completed'), 0),
+                    COALESCE(SUM(status = 'failed'), 0),
+                    COALESCE(SUM(status = 'cancelled'), 0),
+                    COALESCE(SUM(CASE WHEN status = 'completed'
+                                  THEN COALESCE(total_bytes, downloaded_bytes)
+                                  ELSE 0 END), 0)
+             FROM downloads",
+            [],
+            |row| {
+                Ok(StatsTotals {
+                    downloads: row.get(0)?,
+                    completed: row.get(1)?,
+                    failed: row.get(2)?,
+                    cancelled: row.get(3)?,
+                    bytes_downloaded: row.get(4)?,
+                })
+            },
+        )?;
+        let by_status = Self::count_by(&conn, "status")?;
+        let by_type = Self::count_by(&conn, "download_type")?;
+        let by_category = Self::count_by(&conn, "COALESCE(category, 'none')")?;
+        let mut statement = conn.prepare(
+            "SELECT date(completed_at), COUNT(*),
+                    COALESCE(SUM(COALESCE(total_bytes, downloaded_bytes)), 0)
+             FROM downloads
+             WHERE status = 'completed' AND completed_at IS NOT NULL
+               AND date(completed_at) >= date('now', '-29 days')
+               AND date(completed_at) <= date('now')
+             GROUP BY date(completed_at)
+             ORDER BY date(completed_at) ASC",
+        )?;
+        let days = statement
+            .query_map([], |row| {
+                Ok(StatsDay {
+                    date: row.get(0)?,
+                    completed: row.get(1)?,
+                    bytes: row.get(2)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(StatsSummary {
+            totals,
+            by_status,
+            by_type,
+            by_category,
+            last_30_days: days,
+        })
+    }
+
+    /// `SELECT <expr>, COUNT(*) ... GROUP BY <expr>`, keyed in order.
+    /// `expr` is always one of the fixed expressions above, never input.
+    fn count_by(conn: &Connection, expr: &str) -> Result<BTreeMap<String, i64>> {
+        let sql =
+            format!("SELECT {expr}, COUNT(*) FROM downloads GROUP BY {expr} ORDER BY {expr} ASC");
+        let mut statement = conn.prepare(&sql)?;
+        let rows = statement.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        Ok(rows.collect::<std::result::Result<BTreeMap<_, _>, _>>()?)
     }
 
     /// Every feed, oldest first.

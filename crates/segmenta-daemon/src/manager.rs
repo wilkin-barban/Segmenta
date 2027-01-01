@@ -5779,6 +5779,11 @@ impl RpcHandler for Manager {
                         .map_err(|err| RpcError::invalid_params(err.to_string()))?;
                     self.package_cancel(&parsed.package_id).await
                 }
+                "stats.summary" => {
+                    let _ = parse(params)?;
+                    let summary = self.store.stats_summary().map_err(store_error)?;
+                    Ok(serde_json::to_value(summary).expect("stats summary serializes"))
+                }
                 "rss.feed.list" => {
                     let _ = parse(params)?;
                     let feeds: Vec<Value> = self
