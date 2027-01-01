@@ -131,6 +131,16 @@ catalog! {
         en: "Remote pairing", es: "Emparejamiento remoto", pt: "Emparelhamento remoto"
     },
     RssFeeds => { en: "RSS subscriptions", es: "Suscripciones RSS", pt: "Inscrições RSS" },
+    Statistics => { en: "Statistics", es: "Estadísticas", pt: "Estatísticas" },
+    StatsDownloads => { en: "Downloads", es: "Descargas", pt: "Downloads" },
+    StatsBytesDownloaded => { en: "Bytes downloaded", es: "Bytes descargados", pt: "Bytes baixados" },
+    StatsByStatus => { en: "By status:", es: "Por estado:", pt: "Por status:" },
+    StatsByType => { en: "By type:", es: "Por tipo:", pt: "Por tipo:" },
+    StatsByCategory => { en: "By category:", es: "Por categoría:", pt: "Por categoria:" },
+    StatsLast30Days => { en: "Last 30 days:", es: "Últimos 30 días:", pt: "Últimos 30 dias:" },
+    StatsNoCategory => { en: "No category", es: "Sin categoría", pt: "Sem categoria" },
+    StatsLoadError => { en: "The statistics could not be loaded", es: "No se pudieron cargar las estadísticas", pt: "Não foi possível carregar as estatísticas" },
+    CloseAction => { en: "Close", es: "Cerrar", pt: "Fechar" },
     VpnInterface => {
         en: "Network interface",
         es: "Interfaz de red",

@@ -10,6 +10,7 @@ pub mod remote_dialog;
 pub mod rss_panel;
 pub mod screenshots;
 pub mod segment_view;
+pub mod stats_panel;
 pub mod tray;
 pub mod window;
 

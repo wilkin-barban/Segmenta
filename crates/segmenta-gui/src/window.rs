@@ -113,6 +113,8 @@ struct Inner {
     remote_dialog: std::cell::RefCell<Option<Rc<crate::remote_dialog::RemoteDialog>>>,
     /// RSS subscriptions panel, when open.
     rss_panel: std::cell::RefCell<Option<Rc<crate::rss_panel::RssPanel>>>,
+    /// Local statistics panel, when open.
+    stats_panel: std::cell::RefCell<Option<Rc<crate::stats_panel::StatsPanel>>>,
     store: RefCell<crate::model::DownloadStore>,
     filter: Cell<Filter>,
     query: RefCell<String>,
@@ -351,6 +353,7 @@ impl SegmentaWindow {
             preferences_requested: std::cell::Cell::new(false),
             remote_dialog: std::cell::RefCell::new(None),
             rss_panel: std::cell::RefCell::new(None),
+            stats_panel: std::cell::RefCell::new(None),
             store: RefCell::new(crate::model::DownloadStore::default()),
             filter: Cell::new(Filter::All),
             query: RefCell::new(String::new()),
@@ -773,6 +776,53 @@ impl SegmentaWindow {
         if let Some(panel) = self.0.rss_panel.borrow_mut().take() {
             panel.window.close();
         }
+    }
+
+    /// Open the local statistics panel.
+    pub fn open_stats_dialog(&self) {
+        if self.0.stats_panel.borrow().is_some() {
+            return;
+        }
+        let panel = Rc::new(crate::stats_panel::StatsPanel::build(&self.0.window));
+        crate::stats_panel::reload(&panel, &self.0.client);
+        panel.window.present();
+        *self.0.stats_panel.borrow_mut() = Some(panel);
+    }
+
+    /// Whether the statistics panel is on screen.
+    pub fn stats_dialog_open(&self) -> bool {
+        self.0
+            .stats_panel
+            .borrow()
+            .as_ref()
+            .map(|panel| panel.window.is_visible())
+            .unwrap_or(false)
+    }
+
+    /// Close the statistics panel.
+    pub fn close_stats_dialog(&self) {
+        if let Some(panel) = self.0.stats_panel.borrow_mut().take() {
+            panel.window.close();
+        }
+    }
+
+    /// Lines currently painted in the statistics panel.
+    pub fn stats_lines(&self) -> Vec<String> {
+        self.0
+            .stats_panel
+            .borrow()
+            .as_ref()
+            .map(|panel| panel.lines.borrow().clone())
+            .unwrap_or_default()
+    }
+
+    /// The summary currently painted in the statistics panel.
+    pub fn stats_data(&self) -> Option<crate::stats_panel::StatsData> {
+        self.0
+            .stats_panel
+            .borrow()
+            .as_ref()
+            .and_then(|panel| panel.data.borrow().clone())
     }
 
     /// Rows currently painted in the RSS panel.
@@ -1931,6 +1981,7 @@ impl Inner {
         );
         menu.append(Some(tr(locale(), Msg::RemotePairing)), Some("win.remote"));
         menu.append(Some(tr(locale(), Msg::RssFeeds)), Some("win.rss"));
+        menu.append(Some(tr(locale(), Msg::Statistics)), Some("win.stats"));
         menu.append(
             Some(tr(locale(), Msg::Preferences)),
             Some("win.preferences"),
@@ -2399,6 +2450,15 @@ impl Inner {
             }
         });
         self.window.add_action(&rss);
+
+        let stats = gtk::gio::SimpleAction::new("stats", None);
+        let handle = Rc::downgrade(self);
+        rss.connect_activate(move |_, _| {
+            if let Some(inner) = handle.upgrade() {
+                SegmentaWindow(inner).open_stats_dialog();
+            }
+        });
+        self.window.add_action(&stats);
 
         let preferences = gtk::gio::SimpleAction::new("preferences", None);
         let handle = Rc::downgrade(self);

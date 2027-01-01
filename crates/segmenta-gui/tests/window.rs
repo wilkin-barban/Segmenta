@@ -2049,6 +2049,72 @@ fn the_rss_panel_edits_a_feed_from_the_preloaded_form() {
 }
 
 #[test]
+fn the_stats_panel_paints_the_summary_the_daemon_answers() {
+    run_gui("stats_panel", || {
+        let app = app("io.github.wilkin.Segmenta.StatsPanel");
+        let fake = DemoClient::with_downloads(vec![download_row("task-1", "downloading", 1)]);
+        fake.set_stats_summary(json!({
+            "totals": {"downloads": 8, "completed": 4, "failed": 1, "cancelled": 1, "bytes_downloaded": 3800},
+            "by_status": {"cancelled": 1, "completed": 4, "failed": 1, "paused": 1, "pending": 1},
+            "by_type": {"direct": 4, "torrent": 1},
+            "by_category": {"none": 2, "video": 3},
+            "last_30_days": [
+                {"date": "2026-12-26", "completed": 1, "bytes": 2000},
+                {"date": "2026-12-29", "completed": 2, "bytes": 1500}
+            ]
+        }));
+        let window = window_with(&app, &fake);
+
+        window.open_stats_dialog();
+        assert!(
+            pump_until(|| window.stats_dialog_open(), Duration::from_secs(3)),
+            "the stats dialog never opened"
+        );
+        assert!(
+            pump_until(|| window.stats_data().is_some(), Duration::from_secs(3)),
+            "the summary never arrived: {:?}",
+            window.stats_lines()
+        );
+        assert_eq!(fake.calls_to("stats.summary").len(), 1);
+
+        let data = window.stats_data().expect("the summary must be painted");
+        assert_eq!(data.downloads, 8);
+        assert_eq!(data.completed, 4);
+        assert_eq!(data.failed, 1);
+        assert_eq!(data.cancelled, 1);
+        assert_eq!(data.bytes_downloaded, 3800);
+        assert_eq!(data.by_type.get("direct"), Some(&4));
+        assert_eq!(data.by_category.get("video"), Some(&3));
+        assert_eq!(data.by_category.get("none"), Some(&2));
+        assert_eq!(
+            data.last_30_days,
+            vec![
+                ("2026-12-26".to_string(), 1, 2000),
+                ("2026-12-29".to_string(), 2, 1500)
+            ]
+        );
+
+        // The painted lines carry the same figures, totals first.
+        let lines = window.stats_lines();
+        assert!(lines[0].ends_with(": 8"), "{lines:?}");
+        assert!(lines[1].ends_with(": 4"), "{lines:?}");
+        assert!(lines[4].ends_with(": 3800"), "{lines:?}");
+        assert!(lines.iter().any(|line| line == "direct: 4"), "{lines:?}");
+        assert!(lines.iter().any(|line| line == "video: 3"), "{lines:?}");
+        assert!(
+            lines.iter().any(|line| line.starts_with("2026-12-29")),
+            "{lines:?}"
+        );
+
+        window.close_stats_dialog();
+        assert!(pump_until(
+            || !window.stats_dialog_open(),
+            Duration::from_secs(3)
+        ));
+    });
+}
+
+#[test]
 fn add_dialog_routes_each_kind_to_its_daemon_method() {
     run_gui("add_dialog_kinds", || {
         let defaults = segmenta_gui::add_dialog::AddDefaults {
