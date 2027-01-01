@@ -641,6 +641,17 @@ pub struct Settings {
     pub update_skipped_version: String,
     /// Version the on-disk extension folder was last prepared for.
     pub update_extension_prepared_for: String,
+    /// File name of the `.deb` asset of the latest known release.
+    pub update_deb_name: String,
+    /// Download URL of that asset.
+    pub update_deb_url: String,
+    /// Size in bytes the service declares for that asset.
+    pub update_deb_size: u64,
+    /// SHA-256 the service publishes for that asset; empty when it publishes none.
+    pub update_deb_sha256: String,
+    /// Version whose package is fully downloaded and verified on disk, ready to
+    /// install; empty when nothing is staged.
+    pub update_ready_version: String,
     /// Newest-last log of what the updater did, capped by the updater itself.
     pub update_history: Vec<UpdateHistoryEntry>,
 }
@@ -716,6 +727,11 @@ impl Default for Settings {
             update_postponed_until_ms: 0,
             update_skipped_version: String::new(),
             update_extension_prepared_for: String::new(),
+            update_deb_name: String::new(),
+            update_deb_url: String::new(),
+            update_deb_size: 0,
+            update_deb_sha256: String::new(),
+            update_ready_version: String::new(),
             update_history: Vec::new(),
         }
     }
@@ -863,6 +879,11 @@ pub const SETTING_KEYS: &[&str] = &[
     "update_postponed_until_ms",
     "update_skipped_version",
     "update_extension_prepared_for",
+    "update_deb_name",
+    "update_deb_url",
+    "update_deb_size",
+    "update_deb_sha256",
+    "update_ready_version",
     "update_history",
 ];
 

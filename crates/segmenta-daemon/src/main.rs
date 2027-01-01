@@ -176,6 +176,9 @@ async fn serve(args: Args) -> Result<(), String> {
         let manager = Arc::clone(&manager);
         let mut shutdown = shutdown_rx.clone();
         tokio::spawn(async move {
+            // Once per process: resume an interrupted update download and
+            // prepare the extension folders at their fixed path.
+            manager.update_reconcile_startup().await;
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
             loop {
                 tokio::select! {

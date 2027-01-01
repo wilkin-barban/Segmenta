@@ -70,10 +70,23 @@ la extensión en el navegador.
 
 ## Registro de ejecución
 
-- PR 1 (chequeo en el daemon): rama `feat/update-check`. Suite local del daemon, la
-  CLI y i18n en verde (incluye el test de integración nuevo contra un feed falso y el
-  inventario IPC con los cuatro métodos clasificados `exception` a la espera del PR
-  de GUI, que los reclasifica). Dos notas de la pasada local: el test de integración
-  cazó su propia carrera al afirmar el historial (el registro `found` llega un
-  instante después de persistir la versión; el test ahora lo espera), y la ayuda de
-  la CLI exige las cadenas localizadas de cada subcomando nuevo en `HELP_TEXT`.
+- PR 1 (chequeo en el daemon): PR #18, rama `feat/update-check`. Suite local del
+  daemon, la CLI y i18n en verde (incluye el test de integración nuevo contra un
+  feed falso y el inventario IPC con los cuatro métodos clasificados `exception` a
+  la espera del PR de GUI, que los reclasifica). Dos notas de la pasada local: el
+  test de integración cazó su propia carrera al afirmar el historial (el registro
+  `found` llega un instante después de persistir la versión; el test ahora lo
+  espera), y la ayuda de la CLI exige las cadenas localizadas de cada subcomando
+  nuevo en `HELP_TEXT`. CI del PR en verde (gates, package, clean-install) y
+  mergeado: main `328da33`.
+- PR 2 (descarga y verificación): rama `feat/update-download`. Al detectar, el
+  daemon descarga el .deb en segundo plano con progreso en el estado, verifica
+  tamaño y SHA-256 contra el digest de la API (sin digest publicado no se prepara
+  nada: fallo cerrado), lo deja en `$XDG_STATE_HOME/segmenta/updates/` y prepara el
+  kit de rollback con el .deb de la versión en curso, traído de su propia release.
+  `update.apply` valida que haya un paquete verificado y pasa la fase a
+  `installing` (la invocación privilegiada llega en el PR 3). La carpeta de la
+  extensión pasa a la ruta fija sin versión y la reconciliación de arranque del
+  daemon la prepara para la versión en curso (y reanuda una descarga interrumpida
+  por un reinicio). Tests locales: integración nueva de descarga/verificación/
+  rollback, inventario IPC y la lib del daemon (63) en verde; clippy limpio.

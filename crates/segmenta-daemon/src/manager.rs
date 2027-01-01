@@ -225,7 +225,7 @@ pub struct Manager {
     store: Arc<Store>,
     secrets: Arc<dyn SecretStore>,
     bus: Arc<EventBus>,
-    settings: Mutex<Settings>,
+    settings: Arc<Mutex<Settings>>,
     http_bucket: Arc<TokenBucket>,
     host_limits: Arc<HostLimits>,
     pairing: std::sync::Mutex<crate::pairing::PairingCodes>,
@@ -251,7 +251,7 @@ pub struct Manager {
     started: std::time::Instant,
     /// Self-update live state (phase, download progress, last error). Everything
     /// durable about updates lives in the settings store; this is only the now.
-    update_rt: Mutex<crate::update::UpdateRuntime>,
+    update_rt: Arc<Mutex<crate::update::UpdateRuntime>>,
     /// Releases feed the checker reads (GitHub in production; a local fake feed
     /// in debug-build tests, see `update::feed_url_from_env`).
     update_feed_url: String,
@@ -268,6 +268,325 @@ struct RssFeedFields {
     destination: Option<String>,
     /// Minutes between polls, when one was supplied.
     interval: Option<u32>,
+}
+
+/// Shared state of the background update tasks (see `Manager::update_ctx`):
+/// everything they need, behind the same `Arc`s the manager itself holds.
+#[derive(Clone)]
+struct UpdateCtx {
+    store: Arc<Store>,
+    settings: Arc<Mutex<Settings>>,
+    rt: Arc<Mutex<crate::update::UpdateRuntime>>,
+    bus: Arc<EventBus>,
+    feed_url: String,
+}
+
+fn update_patch_ctx(
+    ctx: &UpdateCtx,
+    patch: serde_json::Map<String, Value>,
+) -> Result<Settings, RpcError> {
+    let mut current = ctx.settings.lock().unwrap_or_else(|err| err.into_inner());
+    let updated = ctx.store.update_settings(&patch).map_err(store_error)?;
+    *current = updated.clone();
+    Ok(updated)
+}
+
+fn update_record_ctx(ctx: &UpdateCtx, event: &str, version: &str, detail: &str) {
+    let mut history = {
+        let settings = ctx.settings.lock().unwrap_or_else(|err| err.into_inner());
+        settings.update_history.clone()
+    };
+    history.push(crate::store::UpdateHistoryEntry {
+        at_ms: crate::update::now_ms(),
+        event: event.to_string(),
+        version: version.to_string(),
+        detail: detail.to_string(),
+    });
+    if history.len() > crate::update::HISTORY_CAP {
+        history.drain(0..history.len() - crate::update::HISTORY_CAP);
+    }
+    let mut patch = serde_json::Map::new();
+    patch.insert("update_history".to_string(), json!(history));
+    if let Err(err) = update_patch_ctx(ctx, patch) {
+        tracing::warn!(error = %err.message, "update history could not be persisted");
+    }
+}
+
+fn update_set_phase_rt(rt: &Mutex<crate::update::UpdateRuntime>, phase: &str) {
+    let mut rt = rt.lock().unwrap_or_else(|err| err.into_inner());
+    rt.phase = phase.to_string();
+    if phase != "downloading" {
+        rt.downloaded = 0;
+        rt.total = 0;
+    }
+}
+
+fn update_set_error_rt(rt: &Mutex<crate::update::UpdateRuntime>, message: Option<String>) {
+    let mut rt = rt.lock().unwrap_or_else(|err| err.into_inner());
+    rt.last_error = message;
+}
+
+/// HTTP client for the update feed and the packages, mirroring `rss_fetch`:
+/// through the VPN relay when one is active, plain otherwise.
+fn update_build_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
+    let mut builder =
+        reqwest::Client::builder().timeout(std::time::Duration::from_secs(timeout_secs));
+    if let Some(url) = crate::vpn_relay::active_url() {
+        builder =
+            builder.proxy(reqwest::Proxy::all(&url).map_err(|_| "invalid vpn relay".to_string())?);
+    }
+    builder
+        .build()
+        .map_err(|err| format!("cannot build the update http client: {err}"))
+}
+
+/// A failed download or verification: noted in the state and the history,
+/// announced, and back to `available` so the banner can offer a retry. Never
+/// a user-facing error (design §5).
+fn update_download_fail(ctx: &UpdateCtx, version: &str, message: String) {
+    update_set_error_rt(&ctx.rt, Some(message.clone()));
+    update_set_phase_rt(&ctx.rt, "available");
+    update_record_ctx(ctx, "download_failed", version, &message);
+    ctx.bus.publish(
+        "update.event",
+        None,
+        json!({ "kind": "download_failed", "version": version }),
+    );
+}
+
+/// Stream one URL into `part_path`, counting bytes into the live progress
+/// when `track_progress` is set. Aborts past the package cap.
+async fn update_download_file(
+    ctx: &UpdateCtx,
+    url: &str,
+    part_path: &std::path::Path,
+    track_progress: bool,
+) -> Result<u64, String> {
+    use futures_util::StreamExt;
+    use tokio::io::AsyncWriteExt;
+    let client = update_build_client(600)?;
+    let response = client
+        .get(url)
+        .header(
+            reqwest::header::USER_AGENT,
+            concat!("segmenta/", env!("CARGO_PKG_VERSION")),
+        )
+        .send()
+        .await
+        .map_err(|err| format!("the package download failed: {err}"))?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "the package download answered {}",
+            response.status()
+        ));
+    }
+    let mut file = tokio::fs::File::create(part_path)
+        .await
+        .map_err(|err| format!("cannot write {}: {err}", part_path.display()))?;
+    let mut stream = response.bytes_stream();
+    let mut written: u64 = 0;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|err| format!("the package download failed: {err}"))?;
+        written += chunk.len() as u64;
+        if written > crate::update::MAX_DEB_BYTES {
+            let _ = tokio::fs::remove_file(part_path).await;
+            return Err("the package is larger than the update cap".to_string());
+        }
+        file.write_all(&chunk)
+            .await
+            .map_err(|err| format!("cannot write {}: {err}", part_path.display()))?;
+        if track_progress {
+            let mut rt = ctx.rt.lock().unwrap_or_else(|err| err.into_inner());
+            rt.downloaded = written;
+        }
+    }
+    file.flush()
+        .await
+        .map_err(|err| format!("cannot write {}: {err}", part_path.display()))?;
+    Ok(written)
+}
+
+/// The background download of the latest known package: fetch, verify the
+/// size and the SHA-256 the API publishes, stage it, prepare the rollback kit
+/// and land on `ready`. Verification is fail-closed: a release that publishes
+/// no digest stages nothing.
+async fn update_download_task(ctx: UpdateCtx) {
+    let (version, url, size, sha) = {
+        let settings = ctx.settings.lock().unwrap_or_else(|err| err.into_inner());
+        (
+            settings.update_latest_version.clone(),
+            settings.update_deb_url.clone(),
+            settings.update_deb_size,
+            settings.update_deb_sha256.clone(),
+        )
+    };
+    let Some(dir) = crate::update::updates_dir() else {
+        update_download_fail(
+            &ctx,
+            &version,
+            "the state directory is not available".to_string(),
+        );
+        return;
+    };
+    if let Err(err) = std::fs::create_dir_all(&dir) {
+        update_download_fail(
+            &ctx,
+            &version,
+            format!("cannot create {}: {err}", dir.display()),
+        );
+        return;
+    }
+    let part = dir.join(format!("{}.part", crate::update::deb_file_name(&version)));
+    let target = dir.join(crate::update::deb_file_name(&version));
+    match update_download_file(&ctx, &url, &part, true).await {
+        Ok(written) => {
+            if size > 0 && written != size {
+                let _ = std::fs::remove_file(&part);
+                update_download_fail(
+                    &ctx,
+                    &version,
+                    format!(
+                        "the downloaded package has {written} bytes, the release declares {size}"
+                    ),
+                );
+                return;
+            }
+        }
+        Err(message) => {
+            update_download_fail(&ctx, &version, message);
+            return;
+        }
+    }
+    if sha.is_empty() {
+        let _ = std::fs::remove_file(&part);
+        update_download_fail(
+            &ctx,
+            &version,
+            "the release publishes no SHA-256 for its package; refusing to stage it".to_string(),
+        );
+        return;
+    }
+    let digest_path = part.clone();
+    let digest =
+        tokio::task::spawn_blocking(move || crate::update::sha256_file(&digest_path)).await;
+    let digest = match digest {
+        Ok(Ok(digest)) => digest,
+        Ok(Err(message)) => {
+            update_download_fail(&ctx, &version, message);
+            return;
+        }
+        Err(_) => {
+            update_download_fail(&ctx, &version, "the verification task failed".to_string());
+            return;
+        }
+    };
+    if digest != sha {
+        let _ = std::fs::remove_file(&part);
+        update_record_ctx(&ctx, "verify_failed", &version, "");
+        update_download_fail(
+            &ctx,
+            &version,
+            "the downloaded package does not match the published SHA-256".to_string(),
+        );
+        return;
+    }
+    if let Err(err) = std::fs::rename(&part, &target) {
+        update_download_fail(&ctx, &version, format!("cannot stage the package: {err}"));
+        return;
+    }
+    update_record_ctx(&ctx, "downloaded", &version, "");
+    update_record_ctx(&ctx, "verified", &version, "");
+    let mut patch = serde_json::Map::new();
+    patch.insert("update_ready_version".to_string(), json!(version));
+    if let Err(err) = update_patch_ctx(&ctx, patch) {
+        update_download_fail(&ctx, &version, err.message.clone());
+        return;
+    }
+    update_ensure_rollback(&ctx).await;
+    update_set_error_rt(&ctx.rt, None);
+    update_set_phase_rt(&ctx.rt, "ready");
+    ctx.bus.publish(
+        "update.event",
+        None,
+        json!({ "kind": "ready", "version": version }),
+    );
+}
+
+/// Best-effort rollback kit: the package of the version running right now,
+/// fetched from its own release, so an update can be undone offline later.
+/// Any failure is recorded and forgotten — the update itself never waits on it.
+async fn update_ensure_rollback(ctx: &UpdateCtx) {
+    let current = crate::DAEMON_VERSION;
+    let Some(dir) = crate::update::updates_dir() else {
+        return;
+    };
+    let kit_dir = dir.join("rollback");
+    let kit = kit_dir.join(crate::update::deb_file_name(current));
+    if kit.is_file() {
+        return;
+    }
+    let Some(base) = ctx.feed_url.strip_suffix("/releases/latest") else {
+        return;
+    };
+    let tag_url = format!("{base}/releases/tags/v{current}");
+    let client = match update_build_client(30) {
+        Ok(client) => client,
+        Err(_) => return,
+    };
+    let body = match client
+        .get(&tag_url)
+        .header(
+            reqwest::header::USER_AGENT,
+            concat!("segmenta/", env!("CARGO_PKG_VERSION")),
+        )
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .send()
+        .await
+    {
+        Ok(response) if response.status().is_success() => match response.text().await {
+            Ok(body) => body,
+            Err(_) => {
+                update_record_ctx(ctx, "rollback_unavailable", current, "");
+                return;
+            }
+        },
+        _ => {
+            update_record_ctx(ctx, "rollback_unavailable", current, "");
+            return;
+        }
+    };
+    let Some(release) = crate::update::parse_release(&body) else {
+        update_record_ctx(ctx, "rollback_unavailable", current, "");
+        return;
+    };
+    let Some(deb) = release.deb else {
+        update_record_ctx(ctx, "rollback_unavailable", current, "");
+        return;
+    };
+    if std::fs::create_dir_all(&kit_dir).is_err() {
+        return;
+    }
+    let part = kit_dir.join(format!("{}.part", crate::update::deb_file_name(current)));
+    let staged = update_download_file(ctx, &deb.url, &part, false).await;
+    let verified = match staged {
+        Ok(written) => {
+            let size_ok = deb.size == 0 || written == deb.size;
+            let digest_ok = match &deb.sha256 {
+                None => true,
+                Some(expected) => crate::update::sha256_file(&part)
+                    .map(|digest| &digest == expected)
+                    .unwrap_or(false),
+            };
+            size_ok && digest_ok
+        }
+        Err(_) => false,
+    };
+    if verified && std::fs::rename(&part, &kit).is_ok() {
+        update_record_ctx(ctx, "rollback_ready", current, "");
+    } else {
+        let _ = std::fs::remove_file(&part);
+        update_record_ctx(ctx, "rollback_unavailable", current, "");
+    }
 }
 
 impl Manager {
@@ -288,7 +607,7 @@ impl Manager {
             store,
             secrets,
             bus,
-            settings: Mutex::new(settings),
+            settings: Arc::new(Mutex::new(settings)),
             http_bucket,
             host_limits,
             pairing: std::sync::Mutex::new(crate::pairing::PairingCodes::new()),
@@ -304,7 +623,7 @@ impl Manager {
             clock: Mutex::new(Arc::new(LocalClock)),
             scheduler_wake: Arc::new(Notify::new()),
             started: std::time::Instant::now(),
-            update_rt: Mutex::new(crate::update::UpdateRuntime::default()),
+            update_rt: Arc::new(Mutex::new(crate::update::UpdateRuntime::default())),
             update_feed_url: crate::update::feed_url_from_env(),
         }
     }
@@ -3116,61 +3435,137 @@ impl Manager {
 
     // ------------------------------------------------------------ self-update
 
+    /// The pieces of the manager the background update tasks share: the store,
+    /// the settings cache, the live state and the bus, all behind `Arc`s so a
+    /// spawned download keeps working while the RPC that triggered it returns.
+    fn update_ctx(&self) -> UpdateCtx {
+        UpdateCtx {
+            store: Arc::clone(&self.store),
+            settings: Arc::clone(&self.settings),
+            rt: Arc::clone(&self.update_rt),
+            bus: Arc::clone(&self.bus),
+            feed_url: self.update_feed_url.clone(),
+        }
+    }
+
     /// Persist an update-state patch through the same door as `settings.update`
     /// (store first, cache second, under the settings lock), without the side
     /// effects that belong to user-facing settings (rate bucket, DNS).
     fn update_patch(&self, patch: serde_json::Map<String, Value>) -> Result<Settings, RpcError> {
-        let mut current = self.settings.lock().unwrap_or_else(|err| err.into_inner());
-        let updated = self.store.update_settings(&patch).map_err(store_error)?;
-        *current = updated.clone();
-        Ok(updated)
+        update_patch_ctx(&self.update_ctx(), patch)
     }
 
     /// Append one entry to the persisted update history (capped, newest last).
     fn update_record(&self, event: &str, version: &str, detail: &str) {
-        let mut history = self.settings().update_history;
-        history.push(crate::store::UpdateHistoryEntry {
-            at_ms: crate::update::now_ms(),
-            event: event.to_string(),
-            version: version.to_string(),
-            detail: detail.to_string(),
-        });
-        if history.len() > crate::update::HISTORY_CAP {
-            history.drain(0..history.len() - crate::update::HISTORY_CAP);
-        }
-        let mut patch = serde_json::Map::new();
-        patch.insert("update_history".to_string(), json!(history));
-        if let Err(err) = self.update_patch(patch) {
-            tracing::warn!(error = %err.message, "update history could not be persisted");
-        }
+        update_record_ctx(&self.update_ctx(), event, version, detail);
     }
 
     fn update_set_phase(&self, phase: &str) {
-        let mut rt = self.update_rt.lock().unwrap_or_else(|err| err.into_inner());
-        rt.phase = phase.to_string();
-        if phase != "downloading" {
-            rt.downloaded = 0;
-            rt.total = 0;
-        }
+        update_set_phase_rt(&self.update_rt, phase);
     }
 
     fn update_set_error(&self, message: Option<String>) {
-        let mut rt = self.update_rt.lock().unwrap_or_else(|err| err.into_inner());
-        rt.last_error = message;
+        update_set_error_rt(&self.update_rt, message);
+    }
+
+    /// Start the background download of the latest known package, unless one
+    /// is already running or the verified package is already staged.
+    fn update_maybe_start_download(&self) {
+        let settings = self.settings();
+        let version = settings.update_latest_version.clone();
+        if version.is_empty() || settings.update_deb_url.is_empty() {
+            return;
+        }
+        if settings.update_ready_version == version {
+            self.update_set_phase("ready");
+            return;
+        }
+        {
+            let mut rt = self.update_rt.lock().unwrap_or_else(|err| err.into_inner());
+            if rt.phase == "downloading" || rt.phase == "installing" {
+                return;
+            }
+            rt.phase = "downloading".to_string();
+            rt.downloaded = 0;
+            rt.total = settings.update_deb_size;
+        }
+        let ctx = self.update_ctx();
+        tokio::spawn(async move {
+            update_download_task(ctx).await;
+        });
+    }
+
+    /// `update.apply`: the user said "install". This step of the feature only
+    /// validates that a verified package is staged and moves the phase to
+    /// `installing`; the privileged invocation itself lands with the packaging
+    /// step of the same phase, which replaces this body.
+    fn update_apply(&self) -> Result<Value, RpcError> {
+        let settings = self.settings();
+        let ready = !settings.update_ready_version.is_empty()
+            && settings.update_ready_version == settings.update_latest_version
+            && crate::update::version_is_newer(
+                &settings.update_latest_version,
+                crate::DAEMON_VERSION,
+            );
+        if !ready {
+            return Err(RpcError::invalid_params("no verified update is staged"));
+        }
+        self.update_set_phase("installing");
+        self.update_record("install_requested", &settings.update_latest_version, "");
+        self.bus.publish(
+            "update.event",
+            None,
+            json!({ "kind": "installing", "version": settings.update_latest_version }),
+        );
+        self.update_status()
+    }
+
+    /// Startup reconciliation for the updater, run once by the daemon's
+    /// update loop before its first tick: resume a download a restart
+    /// interrupted, and prepare the extension folders at the fixed path for
+    /// the running version (decision 9), so an update — or the first run of
+    /// this release — leaves the browser pointing at fresh files in a path
+    /// that never changes again.
+    pub async fn update_reconcile_startup(&self) {
+        let settings = self.settings();
+        if !settings.update_latest_version.is_empty()
+            && crate::update::version_is_newer(
+                &settings.update_latest_version,
+                crate::DAEMON_VERSION,
+            )
+        {
+            if settings.update_ready_version == settings.update_latest_version {
+                self.update_set_phase("ready");
+            } else if !settings.update_deb_url.is_empty() {
+                self.update_maybe_start_download();
+            }
+        }
+        if settings.update_extension_prepared_for != crate::DAEMON_VERSION {
+            let prepared =
+                tokio::task::spawn_blocking(|| crate::browsers::prepare_extension("all")).await;
+            match prepared {
+                Ok(Ok(_)) => {
+                    let mut patch = serde_json::Map::new();
+                    patch.insert(
+                        "update_extension_prepared_for".to_string(),
+                        json!(crate::DAEMON_VERSION),
+                    );
+                    if self.update_patch(patch).is_ok() {
+                        self.update_record("extension_prepared", crate::DAEMON_VERSION, "");
+                    }
+                }
+                Ok(Err(message)) => {
+                    self.update_record("extension_prepare_failed", crate::DAEMON_VERSION, &message);
+                }
+                Err(_) => {}
+            }
+        }
     }
 
     /// HTTP client for the update feed and the assets, mirroring `rss_fetch`:
     /// through the VPN relay when one is active, plain otherwise.
     fn update_http_client(&self, timeout_secs: u64) -> Result<reqwest::Client, String> {
-        let mut builder =
-            reqwest::Client::builder().timeout(std::time::Duration::from_secs(timeout_secs));
-        if let Some(url) = crate::vpn_relay::active_url() {
-            builder = builder
-                .proxy(reqwest::Proxy::all(&url).map_err(|_| "invalid vpn relay".to_string())?);
-        }
-        builder
-            .build()
-            .map_err(|err| format!("cannot build the update http client: {err}"))
+        update_build_client(timeout_secs)
     }
 
     /// One conditional GET of the releases feed. `Ok(None)` is a 304: the stored
@@ -3251,6 +3646,15 @@ impl Manager {
             patch.insert("update_latest_version".to_string(), json!(release.version));
             patch.insert("update_latest_notes".to_string(), json!(release.notes));
             patch.insert("update_latest_url".to_string(), json!(release.html_url));
+            if let Some(deb) = &release.deb {
+                patch.insert("update_deb_name".to_string(), json!(deb.name));
+                patch.insert("update_deb_url".to_string(), json!(deb.url));
+                patch.insert("update_deb_size".to_string(), json!(deb.size));
+                patch.insert(
+                    "update_deb_sha256".to_string(),
+                    json!(deb.sha256.clone().unwrap_or_default()),
+                );
+            }
         }
         self.update_patch(patch)
             .map_err(|err| err.message.clone())?;
@@ -3266,6 +3670,9 @@ impl Manager {
                     json!({ "kind": "available", "version": latest_version }),
                 );
             }
+            // Decision 7: the package comes down in the background, so the
+            // banner can offer "ready to install" instead of a wait.
+            self.update_maybe_start_download();
         } else {
             self.update_set_phase("idle");
         }
@@ -3381,6 +3788,7 @@ impl Manager {
             "downloaded_bytes": downloaded,
             "total_bytes": total,
             "last_error": last_error,
+            "ready_version": settings.update_ready_version,
             "history": history,
         }))
     }
@@ -6757,6 +7165,7 @@ impl RpcHandler for Manager {
                 "settings.update" => self.settings_update(params),
                 "update.status" => self.update_status(),
                 "update.check_now" => self.update_check_now().await,
+                "update.apply" => self.update_apply(),
                 "update.postpone" => self.update_postpone(params),
                 "update.skip" => self.update_skip(params),
                 "queue.list" => self.queues(),
