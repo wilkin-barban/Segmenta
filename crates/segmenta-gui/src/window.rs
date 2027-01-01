@@ -3145,11 +3145,10 @@ impl Inner {
                     .get("total_bytes")
                     .and_then(Value::as_u64)
                     .unwrap_or(0);
-                let percent = if total > 0 {
-                    downloaded * 100 / total
-                } else {
-                    0
-                };
+                let percent = downloaded
+                    .saturating_mul(100)
+                    .checked_div(total)
+                    .unwrap_or(0);
                 self.update_banner.set_title(&format!(
                     "{} {percent}%",
                     tr(locale, Msg::UpdateDownloadingBanner).replace("{version}", &latest_version)
