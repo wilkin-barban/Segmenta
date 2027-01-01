@@ -555,11 +555,14 @@ fn the_categories_editor_paints_the_switch_and_rows_and_saves_changes() {
         let _ = application.register(gtk::gio::Cancellable::NONE);
         let parent = window_prefs_parent(&application);
 
-        let mut settings = segmenta_gui::model::Settings::default();
-        settings.categories_enabled = true;
-        settings
-            .category_dirs
-            .insert("video".to_string(), "/tmp/seg-videos".to_string());
+        let settings = segmenta_gui::model::Settings {
+            categories_enabled: true,
+            category_dirs: std::collections::BTreeMap::from([(
+                "video".to_string(),
+                "/tmp/seg-videos".to_string(),
+            )]),
+            ..Default::default()
+        };
         let save_log = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let save_sink = {
             let log = std::rc::Rc::clone(&save_log);
