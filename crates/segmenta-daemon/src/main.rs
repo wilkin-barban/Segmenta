@@ -36,6 +36,16 @@ struct Args {
 }
 
 fn main() -> ExitCode {
+    // The privileged self-update mode is bound by the polkit action
+    // `org.segmenta.update` to this exact argv. It runs before any clap
+    // parsing on purpose: `update-helper` is not a user-facing subcommand.
+    if std::env::args().nth(1).as_deref() == Some("update-helper") {
+        return if segmenta_daemon::update_helper::run() == 0 {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
     let args = Args::parse();
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()

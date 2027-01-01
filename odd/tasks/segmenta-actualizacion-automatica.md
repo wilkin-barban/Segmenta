@@ -89,4 +89,25 @@ la extensión en el navegador.
   extensión pasa a la ruta fija sin versión y la reconciliación de arranque del
   daemon la prepara para la versión en curso (y reanuda una descarga interrumpida
   por un reinicio). Tests locales: integración nueva de descarga/verificación/
-  rollback, inventario IPC y la lib del daemon (63) en verde; clippy limpio.
+  rollback, inventario IPC y la lib del daemon (63) en verde; clippy limpio. CI
+  del PR en verde y mergeado: main `dab0d5c`.
+- PR 3 (privilegio y empaquetado): rama `feat/update-privilege`. La acción polkit
+  `org.segmenta.update` (en `packaging/org.segmenta.update.policy`, instalada en
+  `/usr/share/polkit-1/actions/`) autoriza sin contraseña, solo a la sesión local
+  activa, un único programa con un único argumento: `/usr/bin/segmenta-daemon
+  update-helper`. El ayudante es un modo del propio binario del daemon (no un
+  script aparte: misma superficie de privilegio, sin intérpretes): no acepta más
+  argumentos, lee solo la versión pendiente del marcador del usuario, re-deriva
+  el SHA-256 de esa release desde la API de GitHub como root, exige que el
+  paquete preparado coincida y solo entonces ejecuta `dpkg -i`; deja el
+  resultado en `install-result.json` y pide el reinicio del servicio desde una
+  unidad transitoria (fuera del cgroup del servicio, para que el reinicio no se
+  mate a sí mismo). `update.apply` escribe el marcador, borra resultados
+  anteriores y sigue el desenlace; la reconciliación de arranque cierra el
+  ciclo cuando la versión preparada resulta ser la que ya corre. Sin script
+  postinst: los valores por defecto de la propia acción polkit bastan (no se usa
+  rules.d). `check-package.sh` exige la política dentro del .deb. Tests locales:
+  integración del flujo apply→ayudante con un sustituto que cumple el contrato
+  del fichero de resultado, lib del daemon (64) e inventario en verde; clippy
+  limpio. El ayudante real (root, dpkg de verdad) se ejercita en la siembra y el
+  ensayo sobre la máquina de Wilkin, como manda la decisión 8.
