@@ -12,6 +12,7 @@ pub mod screenshots;
 pub mod segment_view;
 pub mod stats_panel;
 pub mod tray;
+pub mod update_ui;
 pub mod window;
 
 // Re-exported so the integration tests can drive the toolkit without

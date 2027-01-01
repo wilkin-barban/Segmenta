@@ -241,6 +241,55 @@ pub fn present(
     let browsers_group = browser_page.group;
     browser_bus.spawn(&client, "extension.status", json!({}));
 
+    // ------------------------------------------------------- Actualizaciones
+    //
+    // The self-update page (0.8.1) runs on its own bus: `update.status`
+    // paints it, `update.check_now` and `update.skip` answer with a fresh
+    // status, and the automatic-check switch persists through the settings
+    // bus like every other preference.
+    let update_bus = Rc::new(RequestBus::new());
+    let update_handlers = UpdateHandlers {
+        check_now: Rc::new({
+            let bus = Rc::clone(&update_bus);
+            let client = Arc::clone(&client);
+            move || {
+                bus.spawn(&client, "update.check_now", json!({}));
+            }
+        }),
+        skip: Rc::new({
+            let bus = Rc::clone(&update_bus);
+            let client = Arc::clone(&client);
+            move || {
+                bus.spawn(&client, "update.skip", json!({}));
+            }
+        }),
+        on_auto: Rc::new({
+            let bus = Rc::clone(&bus);
+            let client = Arc::clone(&client);
+            move |active: bool| {
+                bus.spawn(
+                    &client,
+                    "settings.update",
+                    json!({ "update_auto_check": active }),
+                );
+            }
+        }),
+    };
+    let updates = updates_page(
+        locale(),
+        &json!({}),
+        settings.update_auto_check,
+        update_handlers.clone(),
+    );
+    let updates_widget = updates.page;
+    let updates_state_group = updates.state_group;
+    let updates_history_group = updates.history_group;
+    let updates_rows: Rc<std::cell::RefCell<Vec<adw::ActionRow>>> =
+        Rc::new(std::cell::RefCell::new(updates.rows));
+    let updates_history_rows: Rc<std::cell::RefCell<Vec<adw::ActionRow>>> =
+        Rc::new(std::cell::RefCell::new(updates.history_rows));
+    update_bus.spawn(&client, "update.status", json!({}));
+
     // ------------------------------------------------------------ Web capture
     let capture = adw::PreferencesPage::builder()
         .title(tr(locale(), Msg::PrefsCapture))
@@ -425,6 +474,7 @@ pub fn present(
     dialog.add(&dns.page);
     dialog.add(&site_rules.page);
     dialog.add(&site_logins.page);
+    dialog.add(&updates_widget);
     dialog.add(&about);
 
     // ------------------------------------------------------------ Save helpers
@@ -495,6 +545,47 @@ pub fn present(
                     }
                 }
                 Err(err) => browser_dialog_poll.add_toast(adw::Toast::new(&err.ui_message())),
+            }
+        }
+        gtk::glib::ControlFlow::Continue
+    });
+
+    // Updates poll: every answer on the update bus is a status; repaint the
+    // state rows and the history from it.
+    let updates_poll = Rc::clone(&update_bus);
+    let updates_open_poll = Rc::clone(&open);
+    let updates_dialog_poll = dialog.clone();
+    let updates_state_poll = updates_state_group.clone();
+    let updates_history_poll = updates_history_group.clone();
+    let updates_rows_poll = Rc::clone(&updates_rows);
+    let updates_history_rows_poll = Rc::clone(&updates_history_rows);
+    let updates_handlers_poll = update_handlers.clone();
+    let updates_locale = locale();
+    gtk::glib::timeout_add_local(Duration::from_millis(150), move || {
+        if !updates_open_poll.get() {
+            return gtk::glib::ControlFlow::Break;
+        }
+        for (_, result) in updates_poll.take() {
+            match result {
+                Ok(value) => {
+                    if value.get("current_version").is_some() {
+                        for row in updates_rows_poll.borrow_mut().drain(..) {
+                            updates_state_poll.remove(&row);
+                        }
+                        *updates_rows_poll.borrow_mut() = fill_update_rows(
+                            &updates_state_poll,
+                            updates_locale,
+                            &value,
+                            &updates_handlers_poll,
+                        );
+                        for row in updates_history_rows_poll.borrow_mut().drain(..) {
+                            updates_history_poll.remove(&row);
+                        }
+                        *updates_history_rows_poll.borrow_mut() =
+                            fill_update_history(&updates_history_poll, updates_locale, &value);
+                    }
+                }
+                Err(err) => updates_dialog_poll.add_toast(adw::Toast::new(&err.ui_message())),
             }
         }
         gtk::glib::ControlFlow::Continue
@@ -1231,6 +1322,224 @@ pub struct BrowsersPage {
     pub steps: Vec<adw::ActionRow>,
     /// Notes under the list: manifest is not an install, no store, no signature.
     pub hints: Vec<gtk::Label>,
+}
+
+/// Callbacks the Actualizaciones page needs (0.8.1).
+#[derive(Clone)]
+pub struct UpdateHandlers {
+    /// `update.check_now`.
+    pub check_now: Rc<dyn Fn()>,
+    /// `update.skip`.
+    pub skip: Rc<dyn Fn()>,
+    /// Persist the automatic-check switch through `settings.update`.
+    pub on_auto: Rc<dyn Fn(bool)>,
+}
+
+/// The whole Actualizaciones page: state rows, the automatic-check switch and
+/// the update history, repainted from every `update.status` answer.
+pub struct UpdatesPage {
+    /// The page to add to the dialog.
+    pub page: adw::PreferencesPage,
+    /// The group that holds the state rows.
+    pub state_group: adw::PreferencesGroup,
+    /// Painted state rows.
+    pub rows: Vec<adw::ActionRow>,
+    /// The group that holds the history rows.
+    pub history_group: adw::PreferencesGroup,
+    /// Painted history rows.
+    pub history_rows: Vec<adw::ActionRow>,
+    /// The automatic-check switch.
+    pub auto_check: adw::SwitchRow,
+}
+
+/// Builds the Actualizaciones page and paints `status` into it.
+pub fn updates_page(
+    locale: Locale,
+    status: &Value,
+    auto_check_initial: bool,
+    handlers: UpdateHandlers,
+) -> UpdatesPage {
+    let page = adw::PreferencesPage::builder()
+        .title(tr(locale, Msg::PrefsUpdates))
+        .icon_name("system-software-update-symbolic")
+        .build();
+    let state_group = adw::PreferencesGroup::builder()
+        .title(tr(locale, Msg::UpdateCheckNow))
+        .build();
+    let rows = fill_update_rows(&state_group, locale, status, &handlers);
+    page.add(&state_group);
+
+    let behaviour = adw::PreferencesGroup::new();
+    let auto_check = adw::SwitchRow::builder()
+        .title(tr(locale, Msg::UpdateAutoCheck))
+        .subtitle(tr(locale, Msg::UpdateAutoCheckHint))
+        .active(auto_check_initial)
+        .build();
+    {
+        let on_auto = Rc::clone(&handlers.on_auto);
+        auto_check.connect_notify_local(Some("active"), move |row, _| {
+            on_auto(row.is_active());
+        });
+    }
+    behaviour.add(&auto_check);
+    page.add(&behaviour);
+
+    let history_group = adw::PreferencesGroup::builder()
+        .title(tr(locale, Msg::UpdateHistoryTitle))
+        .build();
+    let history_rows = fill_update_history(&history_group, locale, status);
+    page.add(&history_group);
+
+    UpdatesPage {
+        page,
+        state_group,
+        rows,
+        history_group,
+        history_rows,
+        auto_check,
+    }
+}
+
+/// Paints the state rows of one `update.status` answer into `group`.
+pub fn fill_update_rows(
+    group: &adw::PreferencesGroup,
+    locale: Locale,
+    status: &Value,
+    handlers: &UpdateHandlers,
+) -> Vec<adw::ActionRow> {
+    let mut rows = Vec::new();
+    let current = status
+        .get("current_version")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let current_row = adw::ActionRow::builder()
+        .title(tr(locale, Msg::UpdateCurrentVersion))
+        .subtitle(current)
+        .build();
+    group.add(&current_row);
+    rows.push(current_row);
+
+    let latest = status.get("latest");
+    let (latest_text, offered) = match latest.and_then(|entry| entry.get("version")) {
+        Some(version) => {
+            let mut text = version.as_str().unwrap_or("").to_string();
+            if status.get("phase").and_then(Value::as_str) == Some("ready") {
+                text = format!("{} · {}", text, tr(locale, Msg::UpdateReadyRow));
+            }
+            (
+                text,
+                status
+                    .get("offered")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            )
+        }
+        None => (tr(locale, Msg::UpdateUpToDate).to_string(), false),
+    };
+    let latest_row = adw::ActionRow::builder()
+        .title(tr(locale, Msg::UpdateLatestVersion))
+        .subtitle(latest_text)
+        .build();
+    group.add(&latest_row);
+    rows.push(latest_row);
+
+    let last_check_row = adw::ActionRow::builder()
+        .title(tr(locale, Msg::UpdateLastCheck))
+        .subtitle(crate::update_ui::format_time_ms(
+            status
+                .get("last_check_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        ))
+        .build();
+    group.add(&last_check_row);
+    rows.push(last_check_row);
+
+    let check_row = adw::ActionRow::builder()
+        .title(tr(locale, Msg::UpdateCheckNow))
+        .build();
+    let check_button = gtk::Button::builder()
+        .label(tr(locale, Msg::UpdateCheckNow))
+        .valign(gtk::Align::Center)
+        .build();
+    check_button.add_css_class("suggested-action");
+    {
+        let check_now = Rc::clone(&handlers.check_now);
+        check_button.connect_clicked(move |_| check_now());
+    }
+    check_row.add_suffix(&check_button);
+    group.add(&check_row);
+    rows.push(check_row);
+
+    if offered {
+        if let Some(version) = latest
+            .and_then(|entry| entry.get("version"))
+            .and_then(Value::as_str)
+        {
+            let skip_row = adw::ActionRow::builder()
+                .title(tr(locale, Msg::UpdateSkipVersion))
+                .subtitle(version)
+                .build();
+            let skip_button = gtk::Button::builder()
+                .label(tr(locale, Msg::UpdateSkipVersion))
+                .valign(gtk::Align::Center)
+                .build();
+            {
+                let skip = Rc::clone(&handlers.skip);
+                skip_button.connect_clicked(move |_| skip());
+            }
+            skip_row.add_suffix(&skip_button);
+            group.add(&skip_row);
+            rows.push(skip_row);
+        }
+    }
+    rows
+}
+
+/// Paints the history rows of one `update.status` answer into `group`.
+pub fn fill_update_history(
+    group: &adw::PreferencesGroup,
+    locale: Locale,
+    status: &Value,
+) -> Vec<adw::ActionRow> {
+    let mut rows = Vec::new();
+    let history = status
+        .get("history")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if history.is_empty() {
+        let empty = adw::ActionRow::builder()
+            .title(tr(locale, Msg::UpdateHistoryEmpty))
+            .build();
+        group.add(&empty);
+        rows.push(empty);
+        return rows;
+    }
+    for entry in &history {
+        let event = entry.get("event").and_then(Value::as_str).unwrap_or("");
+        let version = entry.get("version").and_then(Value::as_str).unwrap_or("");
+        let detail = entry.get("detail").and_then(Value::as_str).unwrap_or("");
+        let at = crate::update_ui::format_time_ms(
+            entry.get("at_ms").and_then(Value::as_u64).unwrap_or(0),
+        );
+        let subtitle = if detail.is_empty() {
+            at
+        } else {
+            format!("{at} · {detail}")
+        };
+        let row = adw::ActionRow::builder()
+            .title(format!(
+                "{} — {}",
+                crate::update_ui::history_event_label(locale, event),
+                version
+            ))
+            .subtitle(subtitle)
+            .build();
+        group.add(&row);
+        rows.push(row);
+    }
+    rows
 }
 
 fn hint_label(locale: Locale, msg: Msg) -> gtk::Label {

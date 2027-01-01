@@ -167,6 +167,14 @@ struct Inner {
     closed: Cell<bool>,
     tray_active: Cell<bool>,
     daemon_version: RefCell<Option<String>>,
+    /// Self-update banner over the content (0.8.1).
+    update_banner: adw::Banner,
+    /// Last `update.status` answer, for the banner and the what's-new dialog.
+    update_status: RefCell<Option<Value>>,
+    /// Version whose post-update extension toast this process already showed.
+    update_toasted: RefCell<Option<String>>,
+    /// The what's-new dialog, while open.
+    update_dialog: RefCell<Option<adw::Dialog>>,
 }
 
 /// Requests in flight, matched by [`RequestBus`] id.
@@ -205,6 +213,11 @@ enum Pending {
         offset: usize,
         pages: usize,
     },
+    /// `update.status` for the banner (0.8.1).
+    UpdateStatus,
+    /// `update.apply` / `update.postpone` / `update.check_now` from the banner
+    /// or its dialog: the answer is a fresh status, painted like one.
+    UpdateAction,
 }
 
 /// What the batch confirmation dialog is confirming.
@@ -392,6 +405,10 @@ impl SegmentaWindow {
             closed: Cell::new(false),
             tray_active: Cell::new(false),
             daemon_version: RefCell::new(None),
+            update_banner: adw::Banner::builder().revealed(false).build(),
+            update_status: RefCell::new(None),
+            update_toasted: RefCell::new(None),
+            update_dialog: RefCell::new(None),
         });
 
         inner.build_layout();
@@ -2074,6 +2091,17 @@ impl Inner {
         // `search-mode-enabled`, and hiding it with `set_visible(false)` used to keep it
         // out of the layout so the toggle never drew it.
         content_toolbar.add_top_bar(&self.search_bar);
+        // The self-update banner lives under the search bar, over the content:
+        // revealed only when the daemon offers a version (0.8.1).
+        content_toolbar.add_top_bar(&self.update_banner);
+        {
+            let handle = Rc::downgrade(self);
+            self.update_banner.connect_button_clicked(move |_| {
+                if let Some(inner) = handle.upgrade() {
+                    inner.open_update_dialog();
+                }
+            });
+        }
         content_toolbar.set_content(Some(&self.stack));
 
         let content_page = adw::NavigationPage::builder()
@@ -2446,6 +2474,15 @@ impl Inner {
     }
 
     fn install_actions(self: &Rc<Self>) {
+        // The button of the post-update toast: open the folder the browser
+        // loads the extension from, so reloading it is one gesture away.
+        let folder = gtk::gio::SimpleAction::new("open-extension-folder", None);
+        folder.connect_activate(move |_, _| {
+            let dir = gtk::glib::user_data_dir().join("segmenta/extensions/chromium");
+            let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+        });
+        self.window.add_action(&folder);
+
         let add = gtk::gio::SimpleAction::new("add", None);
         let handle = Rc::downgrade(self);
         add.connect_activate(move |_, _| {
@@ -2598,6 +2635,7 @@ impl Inner {
         self.load_settings();
         self.reload_all();
         self.reload_vpn();
+        self.refresh_update_status();
         // The sidebar section starts with whatever the daemon already has.
         self.refresh_packages();
     }
@@ -2696,6 +2734,11 @@ impl Inner {
             match event {
                 ClientEvent::Connected => {
                     self.connected.set(true);
+                    // A reconnect can mean the daemon was restarted by its own
+                    // update: re-ask its version (a change relaunches the GUI,
+                    // see the Hello answer) and the update state.
+                    self.request("system.hello", json!({}), Pending::Hello);
+                    self.refresh_update_status();
                     // The worker just connected (possibly after a retry): if the snapshot
                     // is empty or in error, fetch it now instead of staying on the
                     // spinner. This is what a late socket activation needs.
@@ -2766,7 +2809,14 @@ impl Inner {
                         .get("daemon_version")
                         .and_then(Value::as_str)
                         .map(str::to_string);
-                    *self.daemon_version.borrow_mut() = version;
+                    let previous = self.daemon_version.replace(version.clone());
+                    if let (Some(previous), Some(version)) = (previous, version) {
+                        if previous != version {
+                            // The daemon changed version under a running GUI
+                            // (it updated itself): come back on the new binary.
+                            self.relaunch_after_update();
+                        }
+                    }
                 }
                 Err(err) => {
                     // First real diagnosis of a broken connection: surface it.
@@ -2781,6 +2831,15 @@ impl Inner {
                         self.apply_settings_to_ui();
                     }
                 }
+                Err(err) => self.toast(&err.ui_message()),
+            },
+            Pending::UpdateStatus => {
+                if let Ok(value) = result {
+                    self.apply_update_status(value);
+                }
+            }
+            Pending::UpdateAction => match result {
+                Ok(value) => self.apply_update_status(value),
                 Err(err) => self.toast(&err.ui_message()),
             },
             Pending::Reload => match result {
@@ -2998,6 +3057,7 @@ impl Inner {
     fn handle_notification(&self, method: &str, params: Value) {
         match method {
             "download.event" => self.handle_download_event(params),
+            "update.event" => self.refresh_update_status(),
             "system.resync_required" => {
                 // The daemon lost events for this client: reload everything.
                 self.reload_all();
@@ -3012,6 +3072,148 @@ impl Inner {
             }
             _ => {}
         }
+    }
+
+    /// Ask the daemon for the update state (0.8.1): the answer paints the
+    /// banner, and may fire the post-update extension toast.
+    fn refresh_update_status(&self) {
+        self.request("update.status", json!({}), Pending::UpdateStatus);
+    }
+
+    /// Paint one `update.status` answer: the banner (hidden, progress,
+    /// offered or installing) and, once per process and version, the toast
+    /// that closes an install whose history says this very version landed.
+    fn apply_update_status(&self, status: Value) {
+        let locale = locale();
+        let phase = status
+            .get("phase")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let offered = status
+            .get("offered")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let latest_version = status
+            .pointer("/latest/version")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let current_version = status
+            .get("current_version")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        *self.update_status.borrow_mut() = Some(status.clone());
+
+        let installed_here = status
+            .get("history")
+            .and_then(Value::as_array)
+            .and_then(|history| history.first())
+            .map(|entry| {
+                entry.get("event").and_then(Value::as_str) == Some("installed")
+                    && entry.get("version").and_then(Value::as_str)
+                        == Some(current_version.as_str())
+            })
+            .unwrap_or(false);
+        if installed_here
+            && self.update_toasted.borrow().as_deref() != Some(current_version.as_str())
+        {
+            *self.update_toasted.borrow_mut() = Some(current_version.clone());
+            let toast = adw::Toast::builder()
+                .title(tr(locale, Msg::UpdateExtensionToast).replace("{version}", &current_version))
+                .button_label(tr(locale, Msg::UpdateOpenFolder))
+                .action_name("win.open-extension-folder")
+                .timeout(0)
+                .build();
+            self.toast_overlay.add_toast(toast);
+        }
+
+        if phase == "installing" {
+            self.update_banner.set_title(
+                &tr(locale, Msg::UpdateInstallingBanner).replace("{version}", &latest_version),
+            );
+            self.update_banner.set_button_label(None);
+            self.update_banner.set_revealed(true);
+        } else if offered && matches!(phase.as_str(), "available" | "downloading" | "ready") {
+            if phase == "downloading" {
+                let downloaded = status
+                    .get("downloaded_bytes")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let total = status
+                    .get("total_bytes")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let percent = downloaded
+                    .saturating_mul(100)
+                    .checked_div(total)
+                    .unwrap_or(0);
+                self.update_banner.set_title(&format!(
+                    "{} {percent}%",
+                    tr(locale, Msg::UpdateDownloadingBanner).replace("{version}", &latest_version)
+                ));
+                self.update_banner.set_button_label(None);
+            } else {
+                self.update_banner.set_title(
+                    &tr(locale, Msg::UpdateAvailableTitle).replace("{version}", &latest_version),
+                );
+                self.update_banner
+                    .set_button_label(Some(tr(locale, Msg::UpdateSeeNews)));
+            }
+            self.update_banner.set_revealed(true);
+        } else {
+            self.update_banner.set_revealed(false);
+        }
+    }
+
+    /// Open the what's-new dialog over the last known status; its buttons run
+    /// `update.apply` / `update.postpone` on this window's bus.
+    fn open_update_dialog(self: &Rc<Self>) {
+        let Some(status) = self.update_status.borrow().clone() else {
+            return;
+        };
+        let handle = Rc::downgrade(self);
+        let dialog = crate::update_ui::notes_dialog(
+            &status,
+            Rc::new(move |action: &str| {
+                let Some(inner) = handle.upgrade() else {
+                    return;
+                };
+                match action {
+                    "apply" => {
+                        inner.request("update.apply", json!({}), Pending::UpdateAction);
+                    }
+                    "postpone" => {
+                        inner.request("update.postpone", json!({}), Pending::UpdateAction);
+                    }
+                    _ => {}
+                }
+            }),
+        );
+        dialog.present(Some(&self.window));
+        *self.update_dialog.borrow_mut() = Some(dialog);
+    }
+
+    /// The daemon changed version under this GUI: start the new binary once
+    /// this process is gone (which also respects the single instance) and
+    /// leave, so the window comes back running the new code.
+    fn relaunch_after_update(&self) {
+        let exe = std::env::current_exe()
+            .unwrap_or_else(|_| std::path::PathBuf::from("/usr/bin/segmenta-gui"));
+        let pid = std::process::id();
+        let script = format!(
+            "while kill -0 {pid} 2>/dev/null; do sleep 0.2; done; exec \"{}\"",
+            exe.display()
+        );
+        let _ = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(script)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+        self.app.quit();
     }
 
     fn handle_download_event(&self, params: Value) {
