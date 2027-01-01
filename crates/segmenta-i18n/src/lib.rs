@@ -505,6 +505,8 @@ catalog! {
     PackageRename => { en: "Rename", es: "Renombrar", pt: "Renomear" },
     PackageName => { en: "Name", es: "Nombre", pt: "Nome" },
     KeepPartial => { en: "Keep downloaded part", es: "Conservar lo descargado", pt: "Manter o que foi baixado" },
+    RefreshLink => { en: "Refresh link", es: "Refrescar enlace", pt: "Atualizar link" },
+    RefreshLinkDone => { en: "Link refreshed: the task is queued again", es: "Enlace refrescado: la tarea vuelve a la cola", pt: "Link atualizado: a tarefa voltou para a fila" },
     DebridClearToken => { en: "Remove token", es: "Borrar token", pt: "Apagar token" },
 }
 
@@ -560,6 +562,8 @@ pub enum ErrorText {
     KeyringUnavailable,
     /// 1032
     MalformedHeader,
+    /// 1089
+    RefreshUnchanged,
     /// Daemon/internal failure (`-32603`, connection problems).
     Internal,
 }
@@ -591,6 +595,7 @@ impl ErrorText {
             1030 => ErrorText::Cancelled,
             1031 => ErrorText::KeyringUnavailable,
             1032 => ErrorText::MalformedHeader,
+            1089 => ErrorText::RefreshUnchanged,
             -32603 | -32600 | -32601 | -32602 | -32700 => ErrorText::Internal,
             _ => return None,
         })
@@ -621,6 +626,7 @@ impl ErrorText {
         ErrorText::Cancelled,
         ErrorText::KeyringUnavailable,
         ErrorText::MalformedHeader,
+        ErrorText::RefreshUnchanged,
         ErrorText::Internal,
     ];
 }
@@ -747,6 +753,11 @@ pub fn tr_error(locale: Locale, error: ErrorText) -> &'static str {
             Locale::En => "The server sent a malformed header",
             Locale::Es => "El servidor envió una cabecera malformada",
             Locale::PtBr => "O servidor enviou um cabeçalho malformado",
+        },
+        RefreshUnchanged => match locale {
+            Locale::En => "The link could not be refreshed: no new link was obtained",
+            Locale::Es => "No se pudo refrescar el enlace: no se obtuvo un enlace nuevo",
+            Locale::PtBr => "Não foi possível atualizar o link: nenhum link novo foi obtido",
         },
         Internal => match locale {
             Locale::En => "Internal error",

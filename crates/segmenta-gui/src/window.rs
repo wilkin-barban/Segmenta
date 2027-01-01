@@ -190,6 +190,8 @@ enum Pending {
     Keep(String),
     /// `download.extract_password` from the detail page dialog.
     ExtractPassword(String),
+    /// `download.refresh` from the detail page (Fase 5, item 2).
+    Refresh(String),
     /// `package.assign` from the detail page.
     Assign(String),
     /// `download.clean_completed`: only `completed` rows, never a file.
@@ -266,6 +268,7 @@ struct DetailPage {
     cancel: gtk::Button,
     delete: gtk::Button,
     keep: gtk::Button,
+    refresh: gtk::Button,
     extract_password: gtk::Button,
     open_folder: gtk::Button,
     /// Package membership editor (Fase 3): position 0 is "no package".
@@ -578,6 +581,25 @@ impl SegmentaWindow {
             .as_ref()
             .map(|d| d.extract_password.clone())
         else {
+            return false;
+        };
+        detail.emit_clicked();
+        true
+    }
+
+    /// Whether the detail page shows the refresh-link action
+    /// (Fase 5, item 2: failed or paused tasks only).
+    pub fn detail_refresh_visible(&self) -> Option<bool> {
+        self.0
+            .detail
+            .borrow()
+            .as_ref()
+            .map(|detail| detail.refresh.is_visible())
+    }
+
+    /// Click the detail page's refresh-link action.
+    pub fn click_detail_refresh(&self) -> bool {
+        let Some(detail) = self.0.detail.borrow().as_ref().map(|d| d.refresh.clone()) else {
             return false;
         };
         detail.emit_clicked();
@@ -2889,6 +2911,22 @@ impl Inner {
                 }
                 Err(err) => self.fail_extract_password_dialog(&err.ui_message()),
             },
+            Pending::Refresh(task_id) => match result {
+                Ok(_) => {
+                    self.toast(tr(locale(), Msg::RefreshLinkDone));
+                    if self
+                        .detail
+                        .borrow()
+                        .as_ref()
+                        .map(|detail| detail.task_id == task_id)
+                        .unwrap_or(false)
+                    {
+                        self.update_detail();
+                    }
+                    self.reload_all();
+                }
+                Err(err) => self.toast(&err.ui_message()),
+            },
             Pending::Keep(task_id) | Pending::Assign(task_id) => match result {
                 Ok(_) => {
                     if self
@@ -3582,6 +3620,8 @@ impl Inner {
         let delete = gtk::Button::with_label("Eliminar");
         delete.add_css_class("destructive-action");
         let keep = gtk::Button::with_label(tr(locale(), Msg::KeepPartial));
+        let refresh = gtk::Button::with_label(tr(locale(), Msg::RefreshLink));
+        refresh.set_visible(item.status.can_refresh());
         let extract_password = gtk::Button::with_label(tr(locale(), Msg::ExtractPasswordAction));
         extract_password.set_visible(item.password_required);
         let open_folder = gtk::Button::with_label("Abrir carpeta");
@@ -3594,6 +3634,7 @@ impl Inner {
             &cancel,
             &delete,
             &keep,
+            &refresh,
             &extract_password,
             &open_folder,
         ] {
@@ -3646,6 +3687,7 @@ impl Inner {
             cancel,
             delete,
             keep,
+            refresh,
             extract_password,
             open_folder,
             package_dropdown,
@@ -3736,6 +3778,18 @@ impl Inner {
                     "download.keep",
                     json!({ "task_id": button_task }),
                     Pending::Keep(button_task.clone()),
+                );
+            }
+        });
+
+        let button_handle = handle.clone();
+        let button_task = task_id.clone();
+        detail.refresh.connect_clicked(move |_| {
+            if let Some(inner) = button_handle.upgrade() {
+                inner.request(
+                    "download.refresh",
+                    json!({ "task_id": button_task }),
+                    Pending::Refresh(button_task.clone()),
                 );
             }
         });
@@ -4585,6 +4639,7 @@ fn update_detail_widgets(detail: &DetailPage, item: &DownloadItem) {
     detail.cancel.set_visible(item.status.can_cancel());
     detail.delete.set_visible(item.status.can_delete());
     detail.keep.set_visible(item.status.can_keep());
+    detail.refresh.set_visible(item.status.can_refresh());
     detail.extract_password.set_visible(item.password_required);
     detail.open_folder.set_visible(!item.final_path.is_empty());
     if let Some(position) = detail

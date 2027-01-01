@@ -114,6 +114,12 @@ impl DownloadStatus {
 
     /// A stopped task whose partial file can be kept as the final file:
     /// `download.keep` in the daemon accepts exactly these states (Fase 3).
+    /// A failed or paused task can ask the daemon for a new link
+    /// (Fase 5, item 2): those are the states `download.refresh` accepts.
+    pub fn can_refresh(&self) -> bool {
+        matches!(self, DownloadStatus::Failed | DownloadStatus::Paused)
+    }
+
     pub fn can_keep(&self) -> bool {
         matches!(
             self,
@@ -244,6 +250,13 @@ pub struct DownloadItem {
     /// The archive waits for an extraction password (Fase 5, item 7).
     #[serde(default)]
     pub password_required: bool,
+    /// Link before the Debrid resolution, when it changed the link
+    /// (Fase 5, item 2).
+    #[serde(default)]
+    pub source_url: Option<String>,
+    /// Successful link refreshes so far (Fase 5, item 2).
+    #[serde(default)]
+    pub refresh_count: u32,
 }
 
 /// Answer of `download.clean_completed`.

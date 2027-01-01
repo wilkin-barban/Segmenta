@@ -98,6 +98,8 @@ fn record(id: &str, url: &str, final_path: &Path) -> DownloadRecord {
         scheduled_at: None,
         password_required: false,
         category: None,
+        source_url: None,
+        refresh_count: 0,
     }
 }
 
