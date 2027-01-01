@@ -50,12 +50,12 @@ Versión: **0.7.0**, sin tag ni release hasta cerrar el hito.
 - [x] T5 — `torrent_via_debrid`: alta remota, polling de progreso, descarga por HTTP y limpieza (S3) — ruta: `segmenta-daemon` — commit: `eb03124` + ver L10/L13.
 - [x] T6 — Verificación de integridad al finalizar (zip en Rust, `7z t` para el resto) con umbral y comprobación bajo demanda (S4) — ruta: `segmenta-daemon` — commit: `b813061` + `d61438b`.
 - [x] T7 — Reparación parcial de ZIP por `Range` + `If-Range` conservando cabeceras y segmentos (S4) — ruta: `segmenta-daemon` — commit: ver L15.
-- [ ] T8 — Contraseñas MRU en keyring y diálogo interactivo cuando ninguna abre (S5) — ruta: `segmenta-daemon`, `segmenta-gui` — commit: pendiente.
-- [ ] T9 — Política de carpeta y envío del origen a la Papelera XDG (S5) — ruta: `segmenta-daemon` — commit: pendiente.
-- [ ] T10 — Árbol de archivos del torrent en probe/alta, con tamaños y colisiones (S6) — ruta: `segmenta-daemon`, `segmenta-gui` — commit: pendiente.
+- [x] T8 — Contraseñas MRU en keyring y diálogo interactivo cuando ninguna abre (S5) — ruta: `segmenta-daemon`, `segmenta-gui` — commit: ver L17 (Fase 5, PR #10).
+- [x] T9 — Política de carpeta y envío del origen a la Papelera XDG (S5) — ruta: `segmenta-daemon` — commit: ver L17 (Fase 5, PR #10).
+- [x] T10 — Árbol de archivos del torrent en probe/alta, con tamaños y colisiones (S6) — ruta: `segmenta-daemon`, `segmenta-gui` — commit: ver L17 (Fase 5, PR #11).
 - [ ] T11 — Blocklists P2P y trackers públicos sólo para torrents públicos (S6) — ruta: `segmenta-daemon` — commit: pendiente.
-- [ ] T12 — Propiedad estricta de archivos y reproducción mientras descarga, más `segmenta torrent create` (S6) — ruta: `segmenta-daemon`, `segmenta-gui`, `segmenta-cli` — commit: pendiente.
-- [ ] T13 — RSS con `.torrent`/`magnet`, edición de feeds y `last_error`/`last_error_at` (S7) — ruta: `segmenta-daemon`, `segmenta-gui` — commit: parcial — torrents y `last_error` cerrados (Fases 3 y 4, ver L16); falta solo la edición de feeds en la GUI.
+- [ ] T12 — Propiedad estricta de archivos y reproducción mientras descarga, más `segmenta torrent create` (S6) — ruta: `segmenta-daemon`, `segmenta-gui`, `segmenta-cli` — commit: parcial — propiedad estricta cerrada (Fase 5, PR #11, ver L17); faltan «reproducir mientras descarga» y `torrent create`, en decisión aparte.
+- [x] T13 — RSS con `.torrent`/`magnet`, edición de feeds y `last_error`/`last_error_at` (S7) — ruta: `segmenta-daemon`, `segmenta-gui` — commit: ver L17 (edición de feeds, Fase 5, PR #9; torrents y `last_error` en Fases 3 y 4, ver L16).
 - [ ] T14 — Cierre: prueba en host de los binarios release, notas 0.8.0 y gates completos (S8, S9) — ruta: documentación — commit: pendiente.
 
 ## Criterios de aceptación
@@ -184,3 +184,33 @@ Versión: **0.7.0**, sin tag ni release hasta cerrar el hito.
     archivos y tiene interruptor en Preferencias; faltan la acción «Reproducir mientras
     descarga», la propiedad estricta de archivos y `segmenta torrent create`.
   - **T14**: es el cierre/release; corresponde a la Fase 6 del programa (0.8.0).
+- L17 — Cierre de la Fase 5 del programa de mejora integral (2026-12-31, ficha
+  `odd/tasks/segmenta-fase5.md`, PR #8–#14): este hito gana cuatro cierres y un
+  parcial nuevo.
+  - **T8 cerrada** (PR #10): contraseñas de extracción como lista MRU en el
+    keyring (alias `extract/passwords`, tope 10, la del entorno nunca se
+    persiste); si ninguna candidata abre, la tarea queda marcada
+    `password_required` y la GUI pide la contraseña con el RPC
+    `download.extract_password`, guardándola solo si funcionó.
+  - **T9 cerrada** (PR #10): con `extract_remove_source` el original va a la
+    **Papelera XDG** (`gio trash`, binario simulable en pruebas por
+    `SEGMENTA_TRASH_BIN`); si el comando falla, el original se queda y el
+    mensaje lo dice — nunca se cae al borrado definitivo —. La extracción
+    publica junto al archivo, como política explícita escrita en la ficha de
+    la Fase 5.
+  - **T10 cerrada** (PR #11): el probe marca `exists`/`owned` por archivo y el
+    alta de la GUI pinta el árbol con casillas y avisos de colisión; la
+    selección viaja en `files[].selected` y el runner la honra con
+    `only_files` de librqbit.
+  - **T12 queda parcial**: la **propiedad estricta** está cerrada (PR #11) —
+    `torrent.add` rechaza con `ERR_FILE_COLLISION` (1088) pisar archivos que
+    Segmenta no creó, salvo confirmación expresa con `overwrite_foreign` —.
+    Siguen fuera, en decisión aparte: «Reproducir mientras descarga» y
+    `segmenta torrent create`.
+  - **T13 cerrada** (PR #9): `rss.feed.update` edita los feeds conservando id,
+    historial de vistos y `last_error*`; la GUI edita con el formulario del
+    alta. (El alta compartió el endurecimiento: su validación ahora rechaza
+    lo que antes clampaba o no miraba.)
+  - **T11 y T5**: sin tocar, como quedaron en L16 — T11 en decisión aparte por
+    su superficie de seguridad y T5 con su límite declarado —.
+  - **T14**: sigue siendo la Fase 6 (release 0.8.0), intacta.
