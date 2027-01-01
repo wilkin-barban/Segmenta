@@ -2341,3 +2341,57 @@ fn extract_password_dialog_sends_the_password_and_shows_daemon_errors() {
         );
     });
 }
+
+#[test]
+fn refresh_link_action_shows_for_failed_and_paused_and_calls_the_rpc() {
+    run_gui("refresh_link_action", || {
+        let app = app("io.github.wilkin.Segmenta.TestRefreshLink");
+        let fake = DemoClient::with_downloads(vec![
+            download_row("task-failed", "failed", 1),
+            download_row("task-done", "completed", 1),
+        ]);
+        let window = window_with(&app, &fake);
+        assert!(pump_until(
+            || window.rows().len() == 2,
+            Duration::from_secs(5)
+        ));
+
+        // A failed task offers the refresh: the daemon answers and the
+        // task is queued again (the fake moves it to pending).
+        assert!(
+            window.click_task("task-failed"),
+            "task-failed is not selectable"
+        );
+        assert!(
+            pump_until(
+                || window.detail_refresh_visible() == Some(true),
+                Duration::from_secs(5)
+            ),
+            "the failed task must show the refresh-link action"
+        );
+        assert!(window.click_detail_refresh());
+        assert!(
+            pump_until(
+                || !fake.calls_to("download.refresh").is_empty(),
+                Duration::from_secs(5)
+            ),
+            "the click must call download.refresh"
+        );
+        let calls = fake.calls_to("download.refresh");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["task_id"], "task-failed");
+
+        // A completed task does not offer it.
+        assert!(
+            window.click_task("task-done"),
+            "task-done is not selectable"
+        );
+        assert!(
+            pump_until(
+                || window.detail_refresh_visible() == Some(false),
+                Duration::from_secs(5)
+            ),
+            "the completed task must not show the refresh-link action"
+        );
+    });
+}

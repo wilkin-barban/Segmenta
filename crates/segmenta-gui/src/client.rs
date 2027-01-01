@@ -454,6 +454,7 @@ impl Client for DemoClient {
             "download.resume" => Self::set_status(&mut state, &params, "downloading"),
             "download.cancel" => Self::set_status(&mut state, &params, "cancelled"),
             "download.keep" => Self::set_status(&mut state, &params, "completed"),
+            "download.refresh" => Self::set_status(&mut state, &params, "pending"),
             "download.extract_password" => {
                 let task_id = params
                     .get("task_id")

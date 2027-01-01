@@ -389,6 +389,8 @@ mod tests {
             quarantine_path: None,
             scheduled_at: None,
             password_required: false,
+            source_url: None,
+            refresh_count: 0,
             category: None,
             media_kind: None,
             playlist_title: None,

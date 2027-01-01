@@ -97,7 +97,7 @@ fn every_message_exists_in_the_three_catalogs() {
 
 #[test]
 fn every_error_code_has_a_translation_and_unknown_codes_fall_through() {
-    assert_eq!(ErrorText::ALL.len(), 24);
+    assert_eq!(ErrorText::ALL.len(), 25);
     for error in ErrorText::ALL {
         for locale in [Locale::En, Locale::Es, Locale::PtBr] {
             assert!(
@@ -109,7 +109,7 @@ fn every_error_code_has_a_translation_and_unknown_codes_fall_through() {
     // The stable codes of OpenSpec 07 plus the engine table map to a message.
     for code in [
         1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008, 1009, 1010, 1011, 1021, 1022, 1023, 1024,
-        1025, 1026, 1027, 1028, 1029, 1030, 1031, 1032, -32603, -32700,
+        1025, 1026, 1027, 1028, 1029, 1030, 1031, 1032, 1089, -32603, -32700,
     ] {
         assert!(ErrorText::from_code(code).is_some(), "code {code}");
     }
