@@ -69,6 +69,12 @@ struct ProbeFile {
     path: String,
     length: u64,
     selected: bool,
+    /// Whether something already sits at this file's destination path
+    /// (Fase 5, item 9). The probe itself has no destination or store, so it
+    /// reports `false` and the manager fills the real value in.
+    exists: bool,
+    /// Whether that destination path belongs to a registered task.
+    owned: bool,
 }
 
 impl ProbeFile {
@@ -78,6 +84,8 @@ impl ProbeFile {
             "path": self.path,
             "length": self.length,
             "selected": self.selected,
+            "exists": self.exists,
+            "owned": self.owned,
         })
     }
 }
@@ -146,6 +154,8 @@ fn probe_metainfo(
                 path: sanitize_path_components(&file.path)?,
                 length: file.length,
                 selected: true,
+                exists: false,
+                owned: false,
             });
         }
         validate_piece_budget(total, info.piece_length, info.pieces.len())?;
@@ -161,6 +171,8 @@ fn probe_metainfo(
         path: sanitize_path_components(&[name.as_bytes()])?,
         length,
         selected: true,
+        exists: false,
+        owned: false,
     }];
     Ok((length, entries))
 }
@@ -181,6 +193,7 @@ pub async fn probe_torrent(
             "info_hash": "",
             "total_bytes": null,
             "files": [],
+            "collisions": [],
             "source_type": "magnet",
         }))
     } else {
@@ -206,6 +219,7 @@ pub async fn probe_torrent(
             "info_hash": "",
             "total_bytes": total_bytes,
             "files": files,
+            "collisions": [],
             "source_type": "torrent",
         }))
     }
@@ -275,22 +289,46 @@ pub async fn shared_session(
 /// per file is held open while the task runs and dropped with it — every file gets its
 /// head prioritized, not only the first one. Without those handles the pieces come in
 /// whatever order the peers offer, and the caller must not promise ordered playback.
+/// The `only_files` for librqbit from the indexes the user selected
+/// (Fase 5, item 8).
+///
+/// A strict subset maps to `Some(indexes)`; everything selected maps to
+/// `None`, which is exactly the historical behaviour (no restriction).
+pub fn only_files_for(selected: &[usize], file_count: usize) -> Option<Vec<usize>> {
+    if selected.len() < file_count {
+        Some(selected.to_vec())
+    } else {
+        None
+    }
+}
+
+/// The options `run_torrent` hands librqbit.
+///
+/// `overwrite` stays `true`: files owned by Segmenta need it to resume, and
+/// foreign files are guarded before the add, in `torrent.add`
+/// (`ERR_FILE_COLLISION`), never by weakening this.
+pub fn add_torrent_options(only_files: Option<Vec<usize>>) -> librqbit::AddTorrentOptions {
+    librqbit::AddTorrentOptions {
+        overwrite: true,
+        paused: false,
+        only_files,
+        ..Default::default()
+    }
+}
+
 pub async fn run_torrent(
     session: std::sync::Arc<librqbit::Session>,
     source: String,
     cancel: segmenta_core::engine::Canceller,
     sequential: bool,
     file_count: usize,
+    only_files: Option<Vec<usize>>,
     mut on_progress: impl FnMut(TorrentProgress),
 ) -> Result<(), String> {
     let response = session
         .add_torrent(
             librqbit::AddTorrent::from_url(source),
-            Some(librqbit::AddTorrentOptions {
-                overwrite: true,
-                paused: false,
-                ..Default::default()
-            }),
+            Some(add_torrent_options(only_files)),
         )
         .await
         .map_err(|err| err.to_string())?;
@@ -333,5 +371,31 @@ pub async fn run_torrent(
             return Ok(());
         }
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{add_torrent_options, only_files_for};
+
+    #[test]
+    fn only_files_is_none_when_everything_is_selected() {
+        assert_eq!(only_files_for(&[0, 1, 2], 3), None);
+        assert_eq!(only_files_for(&[], 0), None);
+    }
+
+    #[test]
+    fn only_files_carries_exactly_the_selected_indexes_of_a_strict_subset() {
+        assert_eq!(only_files_for(&[0, 2], 3), Some(vec![0, 2]));
+        assert_eq!(only_files_for(&[], 3), Some(vec![]));
+    }
+
+    #[test]
+    fn add_options_keep_overwrite_and_carry_only_files() {
+        let options = add_torrent_options(Some(vec![1, 3]));
+        assert!(options.overwrite);
+        assert!(!options.paused);
+        assert_eq!(options.only_files, Some(vec![1, 3]));
+        assert_eq!(add_torrent_options(None).only_files, None);
     }
 }

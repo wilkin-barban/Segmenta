@@ -306,6 +306,13 @@ catalog! {
     ExtractPasswordAccept => { en: "Extract", es: "Extraer", pt: "Extrair" },
     ExtractPasswordExtracting => { en: "Extracting\u{2026}", es: "Extrayendo\u{2026}", pt: "Extraindo\u{2026}" },
     ExtractPasswordDone => { en: "Archive extracted", es: "Archivo extraído", pt: "Arquivo extraído" },
+    // Torrent file selection and strict ownership (Fase 5, items 8+9)
+    TorrentFilesTitle => { en: "Torrent files", es: "Archivos del torrent", pt: "Arquivos do torrent" },
+    TorrentFilesHint => { en: "Uncheck the files you do not want to download.", es: "Desmarca los archivos que no quieres descargar.", pt: "Desmarque os arquivos que você não quer baixar." },
+    TorrentFileForeign => { en: "Already exists and does not belong to Segmenta", es: "Ya existe y no pertenece a Segmenta", pt: "Já existe e não pertence ao Segmenta" },
+    TorrentCollisionTitle => { en: "Overwrite files that are not Segmenta's?", es: "¿Sobrescribir archivos que no son de Segmenta?", pt: "Substituir arquivos que não são do Segmenta?" },
+    TorrentCollisionBody => { en: "These files already exist in the destination folder and do not belong to any Segmenta download:\n{files}\n\nOverwriting them cannot be undone.", es: "Estos archivos ya existen en la carpeta de destino y no pertenecen a ninguna descarga de Segmenta:\n{files}\n\nSobrescribirlos no se puede deshacer.", pt: "Estes arquivos já existem na pasta de destino e não pertencem a nenhum download do Segmenta:\n{files}\n\nSubstituí-los não pode ser desfeito." },
+    TorrentOverwrite => { en: "Overwrite", es: "Sobrescribir", pt: "Substituir" },
     PrefsAntivirus => { en: "Antivirus", es: "Antivirus", pt: "Antivírus" },
     AntivirusHint => { en: "The engine (ClamAV) is external and Segmenta does not install it. With the switch on and no engine, tasks fail instead of completing; an infected file is moved to quarantine.", es: "El motor (ClamAV) es externo y Segmenta no lo instala. Con el interruptor activo y sin motor, las tareas fallan en vez de completarse; un archivo infectado se mueve a cuarentena.", pt: "O motor (ClamAV) é externo e o Segmenta não o instala. Com a opção ativa e sem motor, as tarefas falham em vez de concluir; um arquivo infectado é movido para a quarentena." },
     AntivirusEnabled => { en: "Scan each download", es: "Analizar cada descarga", pt: "Analisar cada download" },

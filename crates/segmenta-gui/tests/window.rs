@@ -2091,6 +2091,84 @@ fn add_dialog_routes_each_kind_to_its_daemon_method() {
 }
 
 #[test]
+fn add_dialog_paints_torrent_file_selection_and_sends_the_selection() {
+    run_gui("add_dialog_torrent_files", || {
+        let defaults = segmenta_gui::add_dialog::AddDefaults {
+            destination_dir: "/home/user/Downloads".to_string(),
+            connections: 8,
+            clip_monitor_enabled: false,
+        };
+        let form = segmenta_gui::add_dialog::build_form(&defaults);
+        let url = "https://example.com/album.torrent";
+        form.url.set_text(url);
+        assert!(!form.torrent_group.is_visible(), "no files before a probe");
+
+        let probe = json!({
+            "name": "Album",
+            "info_hash": "",
+            "total_bytes": 15,
+            "source_type": "torrent",
+            "collisions": ["foreign.txt"],
+            "files": [
+                { "index": 0, "path": "a.txt", "length": 5, "selected": true,
+                  "exists": false, "owned": false },
+                { "index": 1, "path": "foreign.txt", "length": 7, "selected": true,
+                  "exists": true, "owned": false },
+                { "index": 2, "path": "c.txt", "length": 3, "selected": true,
+                  "exists": false, "owned": false },
+            ],
+        });
+        form.set_torrent_probe(url, &probe);
+        assert!(
+            form.torrent_group.is_visible(),
+            "the probe paints the group"
+        );
+        // One row per file, each with its check on.
+        let mut rows = 0;
+        let mut child = form.torrent_list.first_child();
+        let mut foreign_subtitle = String::new();
+        while let Some(widget) = child {
+            rows += 1;
+            if let Some(row) = widget.downcast_ref::<adw::ActionRow>() {
+                if row.title() == "foreign.txt" {
+                    foreign_subtitle = row.subtitle().unwrap_or_default().to_string();
+                }
+            }
+            child = widget.next_sibling();
+        }
+        assert_eq!(rows, 3);
+        assert_eq!(form.torrent_checks.borrow().len(), 3);
+        assert!(form.torrent_selected().iter().all(|picked| *picked));
+        assert!(
+            !foreign_subtitle.is_empty() && foreign_subtitle.contains("7 B"),
+            "the foreign row shows its size and warning: {foreign_subtitle}"
+        );
+
+        // Unchecking one file is what the add sends.
+        form.torrent_checks.borrow()[1].set_active(false);
+        let (method, params) = segmenta_gui::add_dialog::build_submit(&form);
+        assert_eq!(method, "torrent.add");
+        let files = params["files"].as_array().expect("files array");
+        assert_eq!(files.len(), 3);
+        assert_eq!(files[0]["selected"], json!(true));
+        assert_eq!(files[1]["selected"], json!(false));
+        assert_eq!(files[2]["selected"], json!(true));
+        // And with the foreign file unselected there is no collision left to
+        // confirm: the confirmation only appears for selected collisions.
+        let choices = segmenta_gui::add_dialog::torrent_choices(&probe);
+        assert!(
+            segmenta_gui::add_dialog::selected_collisions(&choices, &form.torrent_selected())
+                .is_empty()
+        );
+        form.torrent_checks.borrow()[1].set_active(true);
+        assert_eq!(
+            segmenta_gui::add_dialog::selected_collisions(&choices, &form.torrent_selected()),
+            vec!["foreign.txt".to_string()]
+        );
+    });
+}
+
+#[test]
 fn the_rss_panel_shows_the_persisted_error_of_a_feed() {
     run_gui("rss_feed_error", || {
         let app = app("io.github.wilkin.Segmenta.RssFeedError");
