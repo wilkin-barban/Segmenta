@@ -133,6 +133,11 @@ enum Command {
         #[command(subcommand)]
         action: ExtensionAction,
     },
+    /// Self-update: status, check now, postpone or skip a version.
+    Update {
+        #[command(subcommand)]
+        action: UpdateAction,
+    },
     /// Ask the daemon for its protocol and version.
     Hello,
     /// Remote control: pair a device, then show or revoke the session.
@@ -210,6 +215,24 @@ enum ExtensionAction {
     Open {
         #[arg(long)]
         browser: String,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum UpdateAction {
+    /// Show the self-update status.
+    Status,
+    /// Check for a newer release right now.
+    Check,
+    /// Silence the banner for a version for 7 days (default: the latest known).
+    Postpone {
+        /// Version to postpone, like 0.8.2.
+        version: Option<String>,
+    },
+    /// Never offer a version again (default: the latest known).
+    Skip {
+        /// Version to skip, like 0.8.2.
+        version: Option<String>,
     },
 }
 
@@ -492,6 +515,36 @@ const HELP_TEXT: &[(&str, &str, &str, &str)] = &[
         "Open browser extensions page.",
         "Abre la página de extensiones del navegador.",
         "Abre a página de extensões do navegador.",
+    ),
+    (
+        "update",
+        "Self-update: status, check now, postpone or skip a version.",
+        "Auto-actualización: estado, comprobar ahora, posponer o saltar una versión.",
+        "Autoatualização: estado, verificar agora, adiar ou ignorar uma versão.",
+    ),
+    (
+        "update.status",
+        "Show the self-update status.",
+        "Muestra el estado de la auto-actualización.",
+        "Mostra o estado da autoatualização.",
+    ),
+    (
+        "update.check",
+        "Check for a newer release right now.",
+        "Comprueba ahora mismo si hay una versión nueva.",
+        "Verifica agora mesmo se há uma versão nova.",
+    ),
+    (
+        "update.postpone",
+        "Silence the banner for a version for 7 days.",
+        "Silencia el aviso de una versión durante 7 días.",
+        "Silencia o aviso de uma versão por 7 dias.",
+    ),
+    (
+        "update.skip",
+        "Never offer a version again.",
+        "No vuelve a ofrecer una versión.",
+        "Não oferece uma versão de novo.",
     ),
     (
         "remote",
@@ -1197,6 +1250,42 @@ fn run(cli: Cli, locale: Locale) -> Result<String, ClientError> {
                     out.push_str(&format!("{result}\n"));
                 } else {
                     out.push_str(&render::render_extension_open(locale, &result));
+                }
+            }
+        },
+        Command::Update { action } => match action {
+            UpdateAction::Status => {
+                let result = client.call("update.status", json!({}))?;
+                if json_out {
+                    out.push_str(&format!("{result}\n"));
+                } else {
+                    out.push_str(&render::render_update_status(locale, &result));
+                }
+            }
+            UpdateAction::Check => {
+                let result = client.call("update.check_now", json!({}))?;
+                if json_out {
+                    out.push_str(&format!("{result}\n"));
+                } else {
+                    out.push_str(&render::render_update_status(locale, &result));
+                }
+            }
+            UpdateAction::Postpone { version } => {
+                let result = client.call("update.postpone", json!({ "version": version }))?;
+                if json_out {
+                    out.push_str(&format!("{result}\n"));
+                } else {
+                    out.push_str(&format!("{}\n", tr(locale, Msg::UpdatePostponedDone)));
+                    out.push_str(&render::render_update_status(locale, &result));
+                }
+            }
+            UpdateAction::Skip { version } => {
+                let result = client.call("update.skip", json!({ "version": version }))?;
+                if json_out {
+                    out.push_str(&format!("{result}\n"));
+                } else {
+                    out.push_str(&format!("{}\n", tr(locale, Msg::UpdateSkippedDone)));
+                    out.push_str(&render::render_update_status(locale, &result));
                 }
             }
         },

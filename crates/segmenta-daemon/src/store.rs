@@ -500,6 +500,24 @@ pub struct QueueRow {
     pub max_active: u32,
 }
 
+/// One entry of the self-update history the Updates page renders (0.8.1).
+///
+/// `event` is a stable machine word (`found`, `downloaded`, `verified`,
+/// `installed`, `install_failed`, `postponed`, `skipped`, `extension_prepared`);
+/// the clients localize around it. `detail` carries the human detail the daemon
+/// recorded (an error message, a path), never a secret.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UpdateHistoryEntry {
+    /// Wall clock of the event, milliseconds since the epoch.
+    pub at_ms: u64,
+    /// Stable event word.
+    pub event: String,
+    /// Version the event is about (the candidate or the installed one).
+    pub version: String,
+    /// Free detail, may be empty.
+    pub detail: String,
+}
+
 /// Settings catalog of OpenSpec 07 §3.9.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -603,6 +621,28 @@ pub struct Settings {
     /// Preferred audio language for video and audio downloads (a language
     /// code such as `es` or `es-419`); empty is no preference.
     pub video_audio_lang: String,
+    /// Whether the daemon checks for a newer Segmenta release on its own (0.8.1).
+    pub update_auto_check: bool,
+    /// Wall clock of the last release check, milliseconds since the epoch.
+    pub update_last_check_ms: u64,
+    /// ETag of the last feed answer, for a conditional next check.
+    pub update_feed_etag: String,
+    /// Newest version the checker has seen (`0.8.2`); empty when never checked.
+    pub update_latest_version: String,
+    /// Body of that release: the "what's new" text the banner shows.
+    pub update_latest_notes: String,
+    /// Human page of that release.
+    pub update_latest_url: String,
+    /// Version silenced with «Ahora no», and until when (milliseconds).
+    pub update_postponed_version: String,
+    /// End of the postpone window, milliseconds since the epoch.
+    pub update_postponed_until_ms: u64,
+    /// Version silenced for good with «Saltar esta versión».
+    pub update_skipped_version: String,
+    /// Version the on-disk extension folder was last prepared for.
+    pub update_extension_prepared_for: String,
+    /// Newest-last log of what the updater did, capped by the updater itself.
+    pub update_history: Vec<UpdateHistoryEntry>,
 }
 
 impl Default for Settings {
@@ -666,6 +706,17 @@ impl Default for Settings {
             video_subtitles_mode: "off".to_string(),
             video_subtitles_lang: "es.*,en.*".to_string(),
             video_audio_lang: String::new(),
+            update_auto_check: true,
+            update_last_check_ms: 0,
+            update_feed_etag: String::new(),
+            update_latest_version: String::new(),
+            update_latest_notes: String::new(),
+            update_latest_url: String::new(),
+            update_postponed_version: String::new(),
+            update_postponed_until_ms: 0,
+            update_skipped_version: String::new(),
+            update_extension_prepared_for: String::new(),
+            update_history: Vec::new(),
         }
     }
 }
@@ -802,6 +853,17 @@ pub const SETTING_KEYS: &[&str] = &[
     "video_subtitles_mode",
     "video_subtitles_lang",
     "video_audio_lang",
+    "update_auto_check",
+    "update_last_check_ms",
+    "update_feed_etag",
+    "update_latest_version",
+    "update_latest_notes",
+    "update_latest_url",
+    "update_postponed_version",
+    "update_postponed_until_ms",
+    "update_skipped_version",
+    "update_extension_prepared_for",
+    "update_history",
 ];
 
 /// The 24-extension default persisted by 0.1.0.
