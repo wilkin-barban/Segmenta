@@ -641,6 +641,7 @@ impl Manager {
             playlist_title: record.playlist_title.clone(),
             scheduled_at: record.scheduled_at.clone(),
             password_required: record.password_required,
+            category: record.category.clone(),
         }
     }
 
@@ -658,6 +659,7 @@ impl Manager {
 
     /// `download.add`
     async fn add_download(&self, params: AddDownloadParams) -> Result<Value, RpcError> {
+        let forced_category = forced_category(params.category.as_deref())?;
         // Kill switch first: without a usable interface nothing is dialed at all.
         vpn_guard(&self.settings())?;
         let parsed_url = url::Url::parse(&params.url)
@@ -686,21 +688,41 @@ impl Manager {
             .connections
             .unwrap_or(settings.max_connections)
             .clamp(1, 32);
-        let destination_dir = params
-            .destination_dir
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(&settings.download_dir));
-        if !destination_dir.is_absolute() {
-            return Err(RpcError::invalid_params(
-                "destination_dir must be an absolute path",
-            ));
-        }
+        let explicit_dir = params.destination_dir.map(PathBuf::from);
         let suggested = params
             .filename
             .as_deref()
             .and_then(sanitize_filename)
             .or_else(|| suggest_filename(&url))
             .unwrap_or_else(|| "download.bin".to_string());
+        // Category routing (Fase 5, item 1): only when the switch is on and
+        // the destination comes from the settings. An explicit
+        // `destination_dir` always wins for the folder; the resolved category
+        // is still the task's data.
+        let category = if settings.categories_enabled {
+            Some(
+                forced_category
+                    .unwrap_or_else(|| {
+                        segmenta_core::category::classify(None, Some(&suggested), None)
+                    })
+                    .as_str()
+                    .to_string(),
+            )
+        } else {
+            None
+        };
+        let destination_dir = match &explicit_dir {
+            Some(dir) => dir.clone(),
+            None => match &category {
+                Some(category) => category_destination(&settings, category),
+                None => PathBuf::from(&settings.download_dir),
+            },
+        };
+        if !destination_dir.is_absolute() {
+            return Err(RpcError::invalid_params(
+                "destination_dir must be an absolute path",
+            ));
+        }
         let task_id = uuid::Uuid::new_v4().to_string();
         tracing::info!(
             task_id = %task_id,
@@ -785,6 +807,7 @@ impl Manager {
             postprocess_message: None,
             scheduled_at: scheduled_at.clone(),
             password_required: false,
+            category,
         };
         // Write the secret first: if there is no keyring the caller gets 1031 and no
         // task is created, so the sensitive header is never silently dropped.
@@ -1815,6 +1838,7 @@ impl Manager {
                 priority: 0,
                 scheduled_at: None,
                 direct: false,
+                category: None,
             };
             match self.add_download(params).await {
                 Ok(_) => {
@@ -1925,8 +1949,25 @@ impl Manager {
     /// slow page must not stall the IPC loop. Every failure keeps the daemon alive and is
     /// reported with its own code, and nothing is registered when nothing was written.
     async fn gallery_add(&self, params: GalleryAddParams) -> Result<Value, RpcError> {
+        let forced = forced_category(params.category.as_deref())?;
         let settings = self.settings();
-        let destination = std::path::PathBuf::from(&settings.download_dir);
+        // Galleries are images by class (Fase 5, item 1): with the switch on
+        // they route through the `images` mapping like any other add whose
+        // destination comes from the settings.
+        let task_category = if settings.categories_enabled {
+            Some(
+                forced
+                    .unwrap_or(segmenta_core::category::Category::Images)
+                    .as_str()
+                    .to_string(),
+            )
+        } else {
+            None
+        };
+        let destination = match &task_category {
+            Some(category) => category_destination(&settings, category),
+            None => std::path::PathBuf::from(&settings.download_dir),
+        };
         if !destination.is_absolute() {
             return Err(RpcError::invalid_params("download_dir is not absolute"));
         }
@@ -1971,6 +2012,7 @@ impl Manager {
         let mut added = 0;
         for file in &files {
             let mut record = blank_record(file, &url, &params.queue_name);
+            record.category = task_category.clone();
             record.completed_at = None;
             record.status = DownloadStatus::Completed;
             record.downloaded_bytes = std::fs::metadata(file)
@@ -2357,6 +2399,7 @@ impl Manager {
                 priority: 0,
                 scheduled_at: None,
                 direct: false,
+                category: None,
             };
             match self.add_download(params).await {
                 Ok(value) => {
@@ -3233,6 +3276,29 @@ fn gallery_package_name(url: &str) -> String {
         .unwrap_or_else(|| "Gallery".to_string())
 }
 
+/// Validate the optional `category` parameter of an add (Fase 5, item 1):
+/// it must name one of the fixed categories.
+fn forced_category(
+    raw: Option<&str>,
+) -> Result<Option<segmenta_core::category::Category>, RpcError> {
+    match raw {
+        None => Ok(None),
+        Some(value) => segmenta_core::category::Category::parse(value)
+            .map(Some)
+            .ok_or_else(|| RpcError::invalid_params(format!("unknown category `{value}`"))),
+    }
+}
+
+/// Folder a category routes to: its `category_dirs` mapping when one exists,
+/// the general download folder otherwise — never an automatic subfolder.
+fn category_destination(settings: &Settings, category: &str) -> PathBuf {
+    settings
+        .category_dirs
+        .get(category)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(&settings.download_dir))
+}
+
 /// A task record for a file the gallery extractor already wrote.
 fn blank_record(file: &std::path::Path, url: &str, queue: &str) -> DownloadRecord {
     DownloadRecord {
@@ -3271,6 +3337,7 @@ fn blank_record(file: &std::path::Path, url: &str, queue: &str) -> DownloadRecor
         batch_id: None,
         scheduled_at: None,
         password_required: false,
+        category: None,
     }
 }
 
@@ -3349,6 +3416,7 @@ impl crate::debrid_torrent_job::DownloadSink for ProductionDownloadSink {
             postprocess_message: None,
             scheduled_at: None,
             password_required: false,
+            category: None,
         };
         self.store
             .insert_download(&record)
@@ -4499,6 +4567,7 @@ impl Manager {
                 "mode must be video, audio or playlist",
             ));
         }
+        let forced = forced_category(params.category.as_deref())?;
         let limit = crate::media::clamp_limit(params.playlist_limit).map_err(Self::media_error)?;
         // Validate the schedule before touching the backend: a bad parameter is the caller's
         // error and must not depend on whether yt-dlp happens to be installed.
@@ -4509,7 +4578,7 @@ impl Manager {
         let host = url.host_str().unwrap_or_default().to_string();
         if !crate::media::is_youtube(&host) {
             // The manifest pipeline resolves the requested height instead of a format id.
-            return self.add_stream_task(url, params.height).await;
+            return self.add_stream_task(url, params.height, forced).await;
         }
         let options = self.media_options()?;
         let tool = crate::media::locate_tool("yt-dlp").map_err(Self::media_error)?;
@@ -4536,7 +4605,23 @@ impl Manager {
             _ => crate::media::MediaTaskKind::YoutubeVideo,
         };
         let settings = self.settings();
-        let dir = PathBuf::from(&settings.download_dir);
+        // The mode fixes the known class (Fase 5, item 1): video/playlist are
+        // `video`, audio is `audio`, unless the caller forced a category.
+        let category = if settings.categories_enabled {
+            Some(
+                forced
+                    .or_else(|| segmenta_core::category::known_from_media_kind(mode))
+                    .unwrap_or(segmenta_core::category::Category::Video)
+                    .as_str()
+                    .to_string(),
+            )
+        } else {
+            None
+        };
+        let dir = match &category {
+            Some(category) => category_destination(&settings, category),
+            None => PathBuf::from(&settings.download_dir),
+        };
         std::fs::create_dir_all(&dir).map_err(|err| {
             RpcError::new(
                 1005,
@@ -4618,6 +4703,7 @@ impl Manager {
             postprocess_message: None,
             scheduled_at: scheduled_at.clone(),
             password_required: false,
+            category,
         };
         self.store.insert_download(&record).map_err(store_error)?;
         self.bus.publish(
@@ -4662,7 +4748,12 @@ impl Manager {
     }
 
     /// `media.add` for a public HLS/DASH manifest.
-    async fn add_stream_task(&self, url: url::Url, height: Option<u32>) -> Result<Value, RpcError> {
+    async fn add_stream_task(
+        &self,
+        url: url::Url,
+        height: Option<u32>,
+        forced: Option<segmenta_core::category::Category>,
+    ) -> Result<Value, RpcError> {
         let client = media_http_client()?;
         // The requested height is honoured end to end: the manifest pipeline resolves
         // it to one variant/representation instead of falling back to the best one.
@@ -4671,7 +4762,21 @@ impl Manager {
             .map_err(Self::media_error)?;
         let ffmpeg = crate::media::locate_tool("ffmpeg").map_err(Self::media_error)?;
         let settings = self.settings();
-        let dir = PathBuf::from(&settings.download_dir);
+        // A stream is video by class (Fase 5, item 1).
+        let category = if settings.categories_enabled {
+            Some(
+                forced
+                    .unwrap_or(segmenta_core::category::Category::Video)
+                    .as_str()
+                    .to_string(),
+            )
+        } else {
+            None
+        };
+        let dir = match &category {
+            Some(category) => category_destination(&settings, category),
+            None => PathBuf::from(&settings.download_dir),
+        };
         std::fs::create_dir_all(&dir).map_err(|err| {
             RpcError::new(
                 1005,
@@ -4715,6 +4820,7 @@ impl Manager {
             postprocess_message: None,
             scheduled_at: None,
             password_required: false,
+            category,
         };
         self.store.insert_download(&record).map_err(store_error)?;
         self.bus.publish(
@@ -4916,10 +5022,13 @@ impl Manager {
             .and_then(|v| v.as_str())
             .ok_or_else(|| RpcError::invalid_params("url parameter is required"))?;
         let settings = self.settings();
-        let destination_dir = params
+        let forced = forced_category(params.get("category").and_then(|v| v.as_str()))?;
+        let explicit_dir = params
             .get("destination_dir")
             .and_then(|v| v.as_str())
-            .map(PathBuf::from)
+            .map(PathBuf::from);
+        let mut destination_dir = explicit_dir
+            .clone()
             .unwrap_or_else(|| PathBuf::from(&settings.download_dir));
         if !destination_dir.is_absolute() {
             return Err(RpcError::invalid_params(
@@ -4951,6 +5060,25 @@ impl Manager {
             .get("name")
             .and_then(|v| v.as_str())
             .unwrap_or("download.bin");
+        // Category routing (Fase 5, item 1): with the switch on and no
+        // explicit folder, the torrent's name classifies the task and a
+        // mapped category folder becomes the destination — before any file
+        // path or collision is resolved against it.
+        let category = if settings.categories_enabled {
+            Some(
+                forced
+                    .unwrap_or_else(|| segmenta_core::category::classify(None, Some(name), None))
+                    .as_str()
+                    .to_string(),
+            )
+        } else {
+            None
+        };
+        if explicit_dir.is_none() {
+            if let Some(category) = &category {
+                destination_dir = category_destination(&settings, category);
+            }
+        }
         let info_hash = metadata
             .get("info_hash")
             .and_then(|v| v.as_str())
@@ -5086,6 +5214,7 @@ impl Manager {
             postprocess_message: None,
             scheduled_at: None,
             password_required: false,
+            category,
         };
 
         self.store.insert_download(&record).map_err(store_error)?;

@@ -313,6 +313,10 @@ pub struct AddDownloadParams {
     /// Moment when the task is scheduled to start (ISO-8601 with tz or HH:MM).
     #[serde(default)]
     pub scheduled_at: Option<String>,
+    /// Force the category of the task (Fase 5, item 1); validated against
+    /// the fixed category set and only applied when category routing is on.
+    #[serde(default)]
+    pub category: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -407,6 +411,9 @@ pub struct DownloadView {
     /// The archive waits for an extraction password (Fase 5, item 7).
     #[serde(default)]
     pub password_required: bool,
+    /// Category resolved at add time (Fase 5, item 1).
+    #[serde(default)]
+    pub category: Option<String>,
 }
 
 /// Parameters of `download.extract_password` (Fase 5, item 7).
@@ -639,6 +646,9 @@ pub struct RemoteEnableParams {
 pub struct GalleryAddParams {
     /// Gallery page to extract.
     pub url: String,
+    /// Force the category of the resulting tasks (Fase 5, item 1).
+    #[serde(default)]
+    pub category: Option<String>,
     /// Queue the resulting tasks belong to.
     #[serde(default = "default_queue")]
     pub queue_name: String,
@@ -749,6 +759,9 @@ pub struct MediaAddParams {
     /// Moment when the task is scheduled to start (ISO-8601 with tz or HH:MM).
     #[serde(default)]
     pub scheduled_at: Option<String>,
+    /// Force the category of the task (Fase 5, item 1).
+    #[serde(default)]
+    pub category: Option<String>,
 }
 
 /// Parameters of `media.status`.

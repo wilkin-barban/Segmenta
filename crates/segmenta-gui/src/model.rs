@@ -952,6 +952,9 @@ pub struct Settings {
     pub download_dir: String,
     #[serde(default)]
     pub category_dirs: BTreeMap<String, String>,
+    /// Route new downloads into their category folder (Fase 5, item 1).
+    #[serde(default)]
+    pub categories_enabled: bool,
     #[serde(default = "default_true")]
     pub capture_enabled: bool,
     #[serde(default = "default_true")]

@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Current schema version, stored in `PRAGMA user_version`.
-pub const SCHEMA_VERSION: i64 = 13;
+pub const SCHEMA_VERSION: i64 = 14;
 
 const SCHEMA_SQL: &str = include_str!("schema.sql");
 
@@ -409,6 +409,9 @@ pub struct DownloadRecord {
     /// password opens it: it waits for `download.extract_password` (Fase 5,
     /// ítem 7). The task keeps its `completed` status.
     pub password_required: bool,
+    /// Category resolved at add time (Fase 5, item 1); `None` when the
+    /// category routing was off or the add did not classify the task.
+    pub category: Option<String>,
 }
 
 /// One row of `torrents`.
@@ -505,6 +508,8 @@ pub struct Settings {
     pub download_dir: String,
     /// Category to directory overrides.
     pub category_dirs: BTreeMap<String, String>,
+    /// Route new tasks into their category folder (Fase 5, item 1).
+    pub categories_enabled: bool,
     /// Capture browser downloads whose extension is listed.
     pub capture_enabled: bool,
     /// Extensions captured by the browser extension.
@@ -601,6 +606,7 @@ impl Default for Settings {
             autostart: false,
             download_dir: default_download_dir(),
             category_dirs: BTreeMap::new(),
+            categories_enabled: false,
             capture_enabled: true,
             capture_torrents: true,
             capture_magnet: true,
@@ -746,6 +752,7 @@ pub const SETTING_KEYS: &[&str] = &[
     "autostart",
     "download_dir",
     "category_dirs",
+    "categories_enabled",
     "capture_extensions",
     "capture_enabled",
     "capture_torrents",
@@ -1396,6 +1403,11 @@ impl Store {
                 "ALTER TABLE downloads ADD COLUMN password_required INTEGER NOT NULL DEFAULT 0",
             )?;
         }
+        if current < 14 && !has_column(&tx, "downloads", "category")? {
+            // Fase 5, ítem 1: the category resolved at add time. Additive and
+            // nullable: every existing task simply has no category yet.
+            tx.execute_batch("ALTER TABLE downloads ADD COLUMN category TEXT")?;
+        }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
         Ok(SCHEMA_VERSION)
@@ -1594,9 +1606,10 @@ impl Store {
                 status, supports_ranges, etag, last_modified, content_type, expected_checksum,
                 error_code, error_message, retry_count, priority, queue_name, download_type,
                 media_kind, media_format, playlist_title, playlist_count, batch_id,
-                quarantine_path, postprocess_exit, postprocess_message, scheduled_at, password_required
+                quarantine_path, postprocess_exit, postprocess_message, scheduled_at, password_required,
+                category
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19,
-                       ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29)",
+                       ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30)",
             params![
                 record.id,
                 record.url,
@@ -1627,6 +1640,7 @@ impl Store {
                 record.postprocess_message,
                 record.scheduled_at,
                 record.password_required as i64,
+                record.category,
             ],
         )?;
         Ok(())
@@ -1928,7 +1942,7 @@ impl Store {
                     error_code, error_message, retry_count, priority, queue_name, download_type,
                     created_at, completed_at,
                     media_kind, media_format, playlist_title, playlist_count, batch_id,
-                    quarantine_path, postprocess_exit, postprocess_message, scheduled_at, password_required
+                    quarantine_path, postprocess_exit, postprocess_message, scheduled_at, password_required, category
              FROM downloads WHERE id = ?1",
         )?;
         let row = statement.query_row(params![id], row_to_record).optional()?;
@@ -1954,7 +1968,7 @@ impl Store {
                             error_code, error_message, retry_count, priority, queue_name, download_type,
                             created_at, completed_at,
                             media_kind, media_format, playlist_title, playlist_count, batch_id,
-                    quarantine_path, postprocess_exit, postprocess_message, scheduled_at, password_required
+                    quarantine_path, postprocess_exit, postprocess_message, scheduled_at, password_required, category
                      FROM downloads WHERE status = ?3 ORDER BY created_at DESC, rowid DESC LIMIT ?1 OFFSET ?2",
                 )?;
                 let mapped =
@@ -1970,7 +1984,7 @@ impl Store {
                             error_code, error_message, retry_count, priority, queue_name, download_type,
                             created_at, completed_at,
                             media_kind, media_format, playlist_title, playlist_count, batch_id,
-                    quarantine_path, postprocess_exit, postprocess_message, scheduled_at, password_required
+                    quarantine_path, postprocess_exit, postprocess_message, scheduled_at, password_required, category
                      FROM downloads ORDER BY created_at DESC, rowid DESC LIMIT ?1 OFFSET ?2",
                 )?;
                 let mapped = statement.query_map(params![limit, offset], row_to_record)?;
@@ -1995,7 +2009,7 @@ impl Store {
                     error_code, error_message, retry_count, priority, queue_name, download_type,
                     created_at, completed_at,
                     media_kind, media_format, playlist_title, playlist_count, batch_id,
-                    quarantine_path, postprocess_exit, postprocess_message, scheduled_at, password_required
+                    quarantine_path, postprocess_exit, postprocess_message, scheduled_at, password_required, category
              FROM downloads WHERE queue_name = ?1 AND status = 'pending'
              ORDER BY priority DESC, created_at ASC, rowid ASC LIMIT ?2",
         )?;
@@ -2570,6 +2584,7 @@ fn row_to_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<DownloadRecord> {
         postprocess_message: row.get(28)?,
         scheduled_at: row.get(29)?,
         password_required: row.get::<_, i64>(30)? != 0,
+        category: row.get(31)?,
     })
 }
 

@@ -12,6 +12,7 @@
 //! * [`error`] — engine error taxonomy shared with the daemon and CLI.
 
 pub mod batch;
+pub mod category;
 pub mod checksum;
 pub mod debrid;
 pub mod debrid_torrent;
