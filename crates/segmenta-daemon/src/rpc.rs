@@ -227,6 +227,14 @@ pub enum FrameError {
 
 /// Read one newline-delimited frame, enforcing the 1 MiB ceiling without buffering
 /// past it.
+///
+/// Cancellation contract: the partial frame accumulates in a buffer local to
+/// this future, so dropping the future mid-frame loses the bytes already
+/// consumed from `reader` and the rest of the line is later read as a new
+/// frame. A caller polling this future inside a `tokio::select!` against
+/// other branches must pin it and keep polling the same future until it
+/// completes (see `ipc::handle_connection`); recreating it per `select!`
+/// round splices frames.
 pub async fn read_frame<R: AsyncBufRead + Unpin>(
     reader: &mut R,
 ) -> Result<Option<Vec<u8>>, FrameError> {

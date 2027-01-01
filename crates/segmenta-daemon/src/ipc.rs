@@ -159,55 +159,67 @@ async fn handle_connection(
     let mut reader = BufReader::new(read_half);
     let mut events_rx = bus.subscribe();
     loop {
-        tokio::select! {
-            frame = read_frame(&mut reader) => {
-                match frame {
-                    Ok(None) => return Ok(()),
-                    Ok(Some(bytes)) => {
-                        let started = Instant::now();
-                        let (response, keep_open) = dispatch_bytes(&bytes, handler.as_ref()).await;
-                        if let Some(error) = response.get("error") {
-                            tracing::warn!(
-                                error_code = error.get("code").and_then(|code| code.as_i64()),
-                                duration_ms = started.elapsed().as_millis() as u64,
-                                "ipc request failed"
-                            );
-                        } else {
-                            tracing::debug!(
-                                duration_ms = started.elapsed().as_millis() as u64,
-                                "ipc request"
-                            );
+        // One read future per frame, pinned outside the event `select!`.
+        // `read_frame` accumulates a partial frame in a buffer local to its
+        // future, so the future must never be dropped mid-frame: polling the
+        // same pinned future across `select!` rounds lets an event be
+        // delivered while a frame is half read without losing a byte of the
+        // prefix. Recreating the future on every round (the previous shape)
+        // dropped the consumed prefix when an event won the round, and the
+        // rest of the line was then parsed as a new frame, answering a valid
+        // request with a spurious PARSE_ERROR (`invalid type: string ","`
+        // for a request cut right after `{"jsonrpc":"2.0`).
+        let mut frame_fut = Box::pin(read_frame(&mut reader));
+        let frame = loop {
+            tokio::select! {
+                frame = &mut frame_fut => break frame,
+                event = events_rx.recv() => {
+                    match event {
+                        Ok(envelope) => {
+                            write_json(&mut write_half, &envelope.notification()).await?;
                         }
-                        if !response.is_null() {
-                            write_json(&mut write_half, &response).await?;
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            write_json(&mut write_half, &resync_notification()).await?;
                         }
-                        if !keep_open {
-                            return Ok(());
-                        }
+                        Err(broadcast::error::RecvError::Closed) => return Ok(()),
                     }
-                    Err(FrameError::TooLarge) => {
-                        let response = serde_json::to_value(Response::failure(
-                            Value::Null,
-                            RpcError::payload_too_large(),
-                        ))
-                        .unwrap_or(Value::Null);
-                        write_json(&mut write_half, &response).await?;
-                        return Ok(());
-                    }
-                    Err(FrameError::Io(err)) => return Err(err),
                 }
             }
-            event = events_rx.recv() => {
-                match event {
-                    Ok(envelope) => {
-                        write_json(&mut write_half, &envelope.notification()).await?;
-                    }
-                    Err(broadcast::error::RecvError::Lagged(_)) => {
-                        write_json(&mut write_half, &resync_notification()).await?;
-                    }
-                    Err(broadcast::error::RecvError::Closed) => return Ok(()),
+        };
+        match frame {
+            Ok(None) => return Ok(()),
+            Ok(Some(bytes)) => {
+                let started = Instant::now();
+                let (response, keep_open) = dispatch_bytes(&bytes, handler.as_ref()).await;
+                if let Some(error) = response.get("error") {
+                    tracing::warn!(
+                        error_code = error.get("code").and_then(|code| code.as_i64()),
+                        duration_ms = started.elapsed().as_millis() as u64,
+                        "ipc request failed"
+                    );
+                } else {
+                    tracing::debug!(
+                        duration_ms = started.elapsed().as_millis() as u64,
+                        "ipc request"
+                    );
+                }
+                if !response.is_null() {
+                    write_json(&mut write_half, &response).await?;
+                }
+                if !keep_open {
+                    return Ok(());
                 }
             }
+            Err(FrameError::TooLarge) => {
+                let response = serde_json::to_value(Response::failure(
+                    Value::Null,
+                    RpcError::payload_too_large(),
+                ))
+                .unwrap_or(Value::Null);
+                write_json(&mut write_half, &response).await?;
+                return Ok(());
+            }
+            Err(FrameError::Io(err)) => return Err(err),
         }
     }
 }
