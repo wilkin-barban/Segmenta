@@ -57,13 +57,20 @@ fn spawn_feed() -> String {
                 }
             }
             let request = String::from_utf8_lossy(&request).to_string();
+            // The tag release echoes whatever tag was asked for, so the kit
+            // always matches the daemon under test, whichever version it is.
+            let tag_body = request.find("/releases/tags/").map(|start| {
+                let tag = request[start + "/releases/tags/".len()..]
+                    .split(|c: char| c.is_whitespace() || c == '/' || c == '?')
+                    .next()
+                    .unwrap_or("v0.0.0")
+                    .to_string();
+                let version = tag.strip_prefix('v').unwrap_or(&tag).to_string();
+                release_body(&tag, &version, port)
+            });
             let (status, content_type, body): (&str, &str, Vec<u8>) =
-                if request.contains("/releases/tags/") {
-                    (
-                        "200 OK",
-                        "application/json",
-                        release_body("v0.8.0", "0.8.0", port).into_bytes(),
-                    )
+                if let Some(tag_body) = tag_body {
+                    ("200 OK", "application/json", tag_body.into_bytes())
                 } else if request.contains("/segmenta.deb") {
                     ("200 OK", "application/octet-stream", PAYLOAD.to_vec())
                 } else {

@@ -5,6 +5,16 @@ Todos los cambios notables de Segmenta se documentan en este archivo.
 El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y el proyecto usa
 [Versionado semántico](https://semver.org/lang/es/).
 
+## [0.8.1] - 2027-01-01
+
+### Added
+
+- Auto-actualización desde la aplicación: el daemon comprueba una vez al día si hay una release nueva, descarga el paquete en segundo plano y lo verifica contra el SHA-256 que publica la API de GitHub antes de ofrecerlo; el cartel de la ventana enseña las notas de la release y el botón «Actualizar ahora» instala con un ayudante privilegiado atado por polkit a un único programa y un único argumento, que re-verifica el hash como root antes de `dpkg -i`.
+- Página «Actualizaciones» en Preferencias: versión instalada, última publicada, última comprobación, interruptor de chequeo automático, «Buscar ahora», «Saltar esta versión» e historial de actualizaciones.
+- La carpeta preparada de la extensión pasa a una ruta fija sin versión (`~/.local/share/segmenta/extensions/<familia>/`), preparada por el daemon; tras actualizar, un aviso ofrece abrirla para recargar la extensión.
+- Kit de reversión: al preparar una actualización se guarda también el paquete de la versión en curso, traído de su propia release y verificado igual.
+- Subcomando `segmenta update` en la CLI (status/check/postpone/skip) y guía de notas de release en `packaging/release-notes-guide.md`: el cuerpo de la GitHub Release es el texto que la app muestra.
+
 ## [0.8.0] - 2027-01-01
 
 ### Added
