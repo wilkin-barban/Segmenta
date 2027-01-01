@@ -216,6 +216,10 @@ pub struct UpdateRuntime {
     pub last_error: Option<String>,
     /// Whether this process already ran its startup check.
     pub startup_check_done: bool,
+    /// A check is running right now: checks are serialized, because two at
+    /// once would each compare against the same stale "previous latest" and
+    /// record the find (and start the download) twice.
+    pub check_in_flight: bool,
 }
 
 impl Default for UpdateRuntime {
@@ -226,6 +230,7 @@ impl Default for UpdateRuntime {
             total: 0,
             last_error: None,
             startup_check_done: false,
+            check_in_flight: false,
         }
     }
 }

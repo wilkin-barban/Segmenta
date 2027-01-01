@@ -292,10 +292,12 @@ fn update_patch_ctx(
 }
 
 fn update_record_ctx(ctx: &UpdateCtx, event: &str, version: &str, detail: &str) {
-    let mut history = {
-        let settings = ctx.settings.lock().unwrap_or_else(|err| err.into_inner());
-        settings.update_history.clone()
-    };
+    // One lock hold for the whole read-append-write: the history is a single
+    // persisted value, and two recorders at once (a check recording its find
+    // while the download it just started records its failure) would
+    // otherwise each write back their own copy and lose the other's entry.
+    let mut current = ctx.settings.lock().unwrap_or_else(|err| err.into_inner());
+    let mut history = current.update_history.clone();
     history.push(crate::store::UpdateHistoryEntry {
         at_ms: crate::update::now_ms(),
         event: event.to_string(),
@@ -307,8 +309,12 @@ fn update_record_ctx(ctx: &UpdateCtx, event: &str, version: &str, detail: &str) 
     }
     let mut patch = serde_json::Map::new();
     patch.insert("update_history".to_string(), json!(history));
-    if let Err(err) = update_patch_ctx(ctx, patch) {
-        tracing::warn!(error = %err.message, "update history could not be persisted");
+    match ctx.store.update_settings(&patch) {
+        Ok(updated) => *current = updated,
+        Err(err) => {
+            let err = store_error(err);
+            tracing::warn!(error = %err.message, "update history could not be persisted");
+        }
     }
 }
 
@@ -3803,10 +3809,31 @@ impl Manager {
         Ok((Some(release), etag))
     }
 
-    /// The check itself: fetch, persist what was learned, announce a find.
+    /// The check itself, serialized: while one check runs, another caller
+    /// (the periodic loop and an explicit `update.check_now` can coincide)
+    /// gets the current state instead of a second run — two concurrent
+    /// checks would compare against the same stale previous latest and
+    /// record the find, and start the download, twice.
+    async fn update_check_inner(&self) -> Result<Value, String> {
+        {
+            let mut rt = self.update_rt.lock().unwrap_or_else(|err| err.into_inner());
+            if rt.check_in_flight {
+                return Ok(json!({ "checked": false, "reason": "in_flight" }));
+            }
+            rt.check_in_flight = true;
+        }
+        let result = self.update_check_run().await;
+        {
+            let mut rt = self.update_rt.lock().unwrap_or_else(|err| err.into_inner());
+            rt.check_in_flight = false;
+        }
+        result
+    }
+
+    /// One check: fetch, persist what was learned, announce a find.
     /// Returns the status JSON on success; on failure the error is recorded in
     /// the runtime state and also returned, for the callers that log it.
-    async fn update_check_inner(&self) -> Result<Value, String> {
+    async fn update_check_run(&self) -> Result<Value, String> {
         self.update_set_phase("checking");
         let (release, etag) = match self.update_fetch_release().await {
             Ok(pair) => pair,
