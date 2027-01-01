@@ -127,3 +127,11 @@ la extensión en el navegador.
   `packaging/release-notes-guide.md` que el cuerpo de la GitHub Release ES el
   texto «qué hay de nuevo» que la app muestra, con su fuente
   (`packaging/release-notes-<versión>.md`) y su formato.
+- Release 0.8.1: PR de versión `release/0.8.1` con el patrón de la 0.8.0
+  (workspace y lockfile, manifiestos de la extensión y su test, nombres de los
+  zip del paquete, metainfo en packaging y en data de la GUI, README,
+  CHANGELOG y `packaging/release-notes-0.8.1.md`, que ya cumple la guía de
+  notas: presenta la auto-actualización en lenguaje llano). Tras el merge:
+  tag `v0.8.1`, GitHub Release con los tres assets verificados de vuelta,
+  siembra manual en la Ubuntu de Wilkin y ensayo real con la 0.8.2
+  auto-instalada por el mecanismo nuevo (decisión 8).

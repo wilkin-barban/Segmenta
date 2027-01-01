@@ -101,21 +101,21 @@ sólo después de que el daemon demuestra que tiene los bytes.
 
 ## Instalación
 
-**Estado de v0.8.0:** captura y hosters resueltos en casa (extractores nativos, FTP/FTPS
-segmentado, captura masiva y Link Grabber), control remoto por HTTPS con un token por
-dispositivo, y el programa de mejora integral empaquetado: vídeo con cookies del navegador,
-subtítulos e idioma de audio; categorías con carpeta propia; refresco de enlace caducado;
-estadísticas locales; edición de feeds RSS; selección de archivos de torrent con aviso de
-colisiones; Papelera XDG y contraseñas recordadas al extraer. La suplantación TLS sigue
-como seam y reproducir mientras descarga queda en decisión aparte.
+**Estado de v0.8.1:** Segmenta se actualiza solo — el daemon comprueba una vez al
+día si hay una versión nueva, la descarga en segundo plano, la verifica contra el
+SHA-256 publicado y la ventana la ofrece con sus notas y un botón que la instala;
+la página «Actualizaciones» de Preferencias guarda el historial. La carpeta de la
+extensión pasa a una ruta fija, así que tras actualizar solo hay que recargarla en
+el navegador. La suplantación TLS sigue como seam y reproducir mientras descarga
+queda en decisión aparte.
 
 ### Opción recomendada: Release `.deb`
 
 Descargá el paquete desde la
-[Release v0.8.0](https://github.com/wilkin-barban/Segmenta/releases/tag/v0.8.0), luego:
+[Release v0.8.1](https://github.com/wilkin-barban/Segmenta/releases/tag/v0.8.1), luego:
 
 ```bash
-sudo apt install ./segmenta_0.8.0-1_amd64.deb
+sudo apt install ./segmenta_0.8.1-1_amd64.deb
 systemctl --user daemon-reload
 systemctl --user enable --now segmenta.socket
 segmenta hello
@@ -299,7 +299,8 @@ en una sola vista; estos son los enlaces directos:
 
 | Versión | Publicación | Release | Notas |
 | --- | --- | --- | --- |
-| **0.8.0** (última) | 2027-01-01 | [Release](https://github.com/wilkin-barban/Segmenta/releases/tag/v0.8.0) | [Notas](packaging/release-notes-0.8.0.md) |
+| **0.8.1** (última) | 2027-01-01 | [Release](https://github.com/wilkin-barban/Segmenta/releases/tag/v0.8.1) | [Notas](packaging/release-notes-0.8.1.md) |
+| 0.8.0 | 2027-01-01 | [Release](https://github.com/wilkin-barban/Segmenta/releases/tag/v0.8.0) | [Notas](packaging/release-notes-0.8.0.md) |
 | 0.7.0 | 2026-11-25 | [Release](https://github.com/wilkin-barban/Segmenta/releases/tag/v0.7.0) | [Notas](packaging/release-notes-0.7.0.md) |
 | 0.6.0 | 2026-11-24 | [Release](https://github.com/wilkin-barban/Segmenta/releases/tag/v0.6.0) | [Notas](packaging/release-notes-0.6.0.md) |
 | 0.5.0 | 2026-11-24 | [Release](https://github.com/wilkin-barban/Segmenta/releases/tag/v0.5.0) | [Notas](packaging/release-notes-0.5.0.md) |
@@ -318,6 +319,9 @@ en una sola vista; estos son los enlaces directos:
 
 ## Estado y límites
 
+- **v0.8.1**: auto-actualización desde la aplicación — chequeo diario en el daemon,
+  descarga verificada en segundo plano, instalación con un toque desde el cartel y
+  página «Actualizaciones» con el historial; ver [`CHANGELOG.md`](CHANGELOG.md).
 - **v0.8.0**: programa de mejora integral empaquetado — vídeo con cookies y subtítulos,
   categorías, refresco de enlace, estadísticas, RSS editable y torrents a la carta;
   ver [`CHANGELOG.md`](CHANGELOG.md).
