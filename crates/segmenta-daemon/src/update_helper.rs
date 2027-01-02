@@ -14,6 +14,14 @@
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
+/// The systemd user unit the package installs for the daemon
+/// (`packaging/segmenta.service`, shipped to `usr/lib/systemd/user/`).
+/// After an update the helper asks the session manager to restart
+/// exactly this unit: any other name restarts nothing and strands the
+/// update cycle in `installing`. The regression tests below pin this
+/// name to the packaged unit file, so the two cannot drift apart again.
+const DAEMON_UNIT: &str = "segmenta.service";
+
 /// Entry point of the helper mode. Returns the process exit code.
 pub fn run() -> i32 {
     match run_inner() {
@@ -27,6 +35,22 @@ pub fn run() -> i32 {
             1
         }
     }
+}
+
+/// The transient-unit command that restarts the daemon two seconds
+/// from now, run as the session user (see `run_inner`): the delay lets
+/// this helper and pkexec exit before the restart lands.
+fn restart_argv() -> [&'static str; 8] {
+    [
+        "systemd-run",
+        "--user",
+        "--on-active=2",
+        "--collect",
+        "/usr/bin/systemctl",
+        "--user",
+        "restart",
+        DAEMON_UNIT,
+    ]
 }
 
 fn run_inner() -> Result<(), String> {
@@ -90,20 +114,7 @@ fn run_inner() -> Result<(), String> {
         &runtime_dir,
         &["systemctl", "--user", "daemon-reload"],
     );
-    let restart = run_as_user(
-        &user,
-        &runtime_dir,
-        &[
-            "systemd-run",
-            "--user",
-            "--on-active=2",
-            "--collect",
-            "/usr/bin/systemctl",
-            "--user",
-            "restart",
-            "segmenta-daemon.service",
-        ],
-    );
+    let restart = run_as_user(&user, &runtime_dir, &restart_argv());
     let restart_requested = reload.is_ok() && restart.is_ok();
     write_result(&home, true, &version, restart_requested, "")?;
     Ok(())
@@ -249,5 +260,35 @@ mod tests {
         assert_eq!(name, "wilkin");
         assert_eq!(home, PathBuf::from("/home/wilkin"));
         assert!(passwd_user(passwd, 4242).is_none());
+    }
+
+    #[test]
+    fn restart_targets_the_daemon_unit() {
+        let argv = restart_argv();
+        assert_eq!(argv[argv.len() - 2], "restart");
+        assert_eq!(argv[argv.len() - 1], DAEMON_UNIT);
+    }
+
+    #[test]
+    fn daemon_unit_matches_the_packaged_unit() {
+        // The package ships exactly one unit file for the daemon, under
+        // packaging/, and the deb assets install it into
+        // usr/lib/systemd/user/. The helper's restart target must be that
+        // unit's name: with any other name the restart silently restarts
+        // nothing (the 0.8.2 self-update installed its package and then
+        // waited forever for a daemon that never restarted).
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let packaged = root.join("packaging").join(DAEMON_UNIT);
+        assert!(
+            packaged.is_file(),
+            "packaging/{DAEMON_UNIT} is not the unit file the package ships"
+        );
+        let gui_manifest = std::fs::read_to_string(root.join("crates/segmenta-gui/Cargo.toml"))
+            .expect("read the GUI crate manifest");
+        let asset = format!("packaging/{DAEMON_UNIT}\", \"usr/lib/systemd/user/\"");
+        assert!(
+            gui_manifest.contains(&asset),
+            "the deb assets do not install packaging/{DAEMON_UNIT} as the user unit"
+        );
     }
 }
